@@ -1,0 +1,736 @@
+#!/bin/bash
+# =============================================================================
+#  claude-box-setup – set up the smallest possible Claude sandbox (root)
+#
+#  Result: Claude Code runs in a container and is allowed very little:
+#    - not your home and no arbitrary folders – only ONE deliberately shared
+#      project folder under /srv/claude-work/<project> (see step 4b), which
+#      'claude-box-start <project>' mounts as /work. Without a project name, /work is
+#      empty and ephemeral as before.
+#    - no USB device – except with 'claude-box-start --usb' EXACTLY ONE device (the one
+#      VID:PID from 'setup --usb-dfu', e.g. a bootloader in DFU mode). WARNING: with --usb
+#      Claude can flash arbitrary firmware onto this microcontroller – intended for
+#      reverse engineering. Protection comes from the scope (one device, only on request,
+#      VID:PID set by root only), not from a ban.
+#      FURTHER-REACHING DANGER (BadUSB): flashed firmware can make the device re-enumerate on the HOST
+#      – as a keyboard (keystroke injection into your session), as mass storage or
+#      as a USB network adapter (a way out bypassing the proxy). The udev rule checks the VID:PID
+#      only on plug-in and blocks only hubs; it does NOT stop a re-enumerated device.
+#      Therefore: point --usb only at a real bootloader, treat the device afterwards as
+#      untrusted (flash known firmware before further use) and, if needed,
+#      allow only the DFU interface class of this VID:PID host-side with usbguard.
+#    - no git/SSH credentials, no root privileges
+#    - only Claude's login persists (volume "claude-box-home"). Everything else
+#      there (settings, hooks, .bashrc, CLAUDE.md) is deleted on every start,
+#      so that a session cannot leave a trap for the next one.
+#    - Network: only via a proxy to allowed hostnames (list in
+#      /etc/claude-box/allowed-domains); LAN, router and your machine are blocked.
+#      Limits: allowed destinations are also channels for data exfiltration – even
+#      api.anthropic.com (e.g. with a foreign API key to a foreign account).
+#      The proxy only checks the name in CONNECT, not the TLS name (SNI): if
+#      an allowed domain sits behind a CDN, other sites of the same CDN may be
+#      reachable through it.
+#    - If Claude breaks out of the container, it is user "claude" on the host –
+#      and then the network filter no longer applies either (the proxy runs as claude).
+#
+#  Install (once and after every change to the scripts) – ONLY from your
+#  reviewed copy under /srv/claude-reviewed/<project> (step 4d), NEVER from
+#  /srv/claude-work/<project>: there the sandbox can change the scripts at any time, even
+#  AFTER your review – what would get installed is whatever it last wrote, as root.
+#    cd /srv/claude-reviewed/claude-sandbox
+#    git status --porcelain            # must be empty (only reviewed, committed states)
+#    sudo install -m 755 claude-box-setup claude-box-start claude-box-review /usr/local/bin/
+#    cmp <(git show HEAD:claude-box-setup) /usr/local/bin/claude-box-setup   # check
+#  FIRST INSTALL (no /srv/claude-reviewed yet, claude-box-review not installed yet):
+#    sudo install -d -m 0700 -o "$USER" -g "$(id -gn)" /srv/claude-reviewed
+#    git clone <your own copy, e.g. ~/Syncthing/…/claude-sandbox> /srv/claude-reviewed/claude-sandbox
+#    cp /srv/claude-work/claude-sandbox/claude-box-review ~/cbr-start   # take ONE copy,
+#    cat -v ~/cbr-start | less          # read EXACTLY this copy completely,
+#    bash ~/cbr-start fetch claude-sandbox <branch>   # then use only it (log, merge)
+#    rm ~/cbr-start                     # afterwards install as above
+#  (The copy is what you read – the sandbox can change the original in the project folder
+#  at any time. After the merge, the reviewed script is in your copy.)
+#  Why: setup runs as root. If it lives in a folder that you (or Syncthing) can
+#  change, anyone who changes the file becomes root at the next sudo.
+#  Setup therefore aborts if it is not placed like that.
+#  Note Debian/Ubuntu: there /usr/local/bin is owned by root:staff and writable for the group
+#  "staff" – setup then aborts in step 0. Install to /usr/sbin
+#  or first: sudo chown root:root /usr/local/bin && sudo chmod 755 /usr/local/bin
+#
+#  Usage:
+#    sudo claude-box-setup             # once: steps 1–6 + build images (repeatable)
+#    sudo claude-box-setup --update    # the same, but build images fresh (new Claude Code)
+#    sudo claude-box-setup --usb-dfu VID:PID   # additionally enable ONE USB device (step 6b)
+#    sudo claude-box-setup --usb-dfu off       # remove the USB enablement again
+#    claude-box-start                  # start proxy + Claude: steps 7–8 (without root, without password)
+#
+#  A re-run WITHOUT --update builds from the cache – Claude Code is not updated then.
+#  A re-run WITHOUT --usb-dfu keeps the existing USB enablement (from /etc/claude-box/usb-dfu).
+#  Options can be combined, e.g.: sudo claude-box-setup --update --usb-dfu 2886:0045
+#
+#  Afterwards you can extend step by step (project folder, device, measuring instrument in the LAN).
+# =============================================================================
+set -euo pipefail   # abort immediately on any error instead of carrying on
+
+# Setup runs as root. Enforce a fixed, root-only-writable search path
+# BEFORE the first command is called (step 0 also uses find/stat/dirname).
+# Otherwise a program running as you could put its own version of e.g. find,
+# stat or install in ~/.local/bin and prepend it to PATH – it would then run
+# as root. (On some distros, incl. Arch/CachyOS, sudo keeps the caller's PATH;
+# #!/usr/bin/env bash would even resolve 'bash' itself through it.)
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+unset BASH_ENV ENV CDPATH
+
+U=claude                              # the sandbox user
+IMAGE=localhost/claude-box            # name of the container image
+PROXY_IMAGE=localhost/claude-box-proxy  # image for the network filter (proxy)
+NET=claude-intern                     # internal Podman network without a route outside
+NET_SUBNET=10.89.99.0/24              # its address range (/24; must not collide with your LAN)
+PROXY_IP=${NET_SUBNET%.*}.2           # fixed IP of the proxy in it (here 10.89.99.2)
+CONF=/etc/claude-box                  # proxy settings (only root may change them)
+WORK_ROOT=/srv/claude-work            # shared working directory (one subfolder per project)
+INBOX_ROOT=/srv/claude-work-inbox     # shared, read-only inbox folder (step 4c)
+OLD_INBOX_ROOT=/srv/claude-work-images  # old name, renamed once in step 4c
+REVIEWED_ROOT=/srv/claude-reviewed     # your reviewed repos – only you, no claude (step 4d)
+PODMAN_MIN=4.3.0                      # --userns=keep-id:uid=… exists from this version on
+
+# Helper: run a command as user "claude".
+#   cd /tmp   – sudo keeps the current directory; but "claude" must not enter your home
+#   -H        – HOME=/home/claude, that is where Podman's storage lives (images, volumes)
+#   env …     – sudo clears the environment; env sets it again:
+#               XDG_RUNTIME_DIR – runtime directory /run/user/<uid>, needed by rootless Podman
+#               DBUS_SESSION_BUS_ADDRESS – session bus of "claude"; without it Podman cannot
+#               use systemd cgroups and prints warnings
+as_claude() {
+  local uid; uid=$(id -u "$U")
+  ( cd /tmp && sudo -u "$U" -H -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@" )
+}
+
+# Abort with message
+abort() { echo "$1"; shift; for z in "$@"; do echo "    $z"; done; exit 1; }
+
+# Lines of a settings file without comments and blank lines (empty is not an error)
+entries() { grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$1" || true; }
+
+# Checks for step 4c/4d – once UP FRONT (below, before anything is changed) and
+# once more in the step itself. They change nothing themselves.
+check_4c() {
+  if [[ -e $OLD_INBOX_ROOT || -L $OLD_INBOX_ROOT ]]; then
+    [[ -d $OLD_INBOX_ROOT && ! -L $OLD_INBOX_ROOT ]] \
+      || abort "4c ✗ ABORT: $OLD_INBOX_ROOT is not a regular folder – please check and remove it"
+    [[ ! -e $INBOX_ROOT && ! -L $INBOX_ROOT ]] \
+      || abort "4c ✗ ABORT: old images folder $OLD_INBOX_ROOT and new inbox folder $INBOX_ROOT both exist" \
+                 "merge the contents (or delete one), then run setup again"
+  fi
+  [[ ! -L $INBOX_ROOT ]] || abort "4c ✗ ABORT: $INBOX_ROOT is a symlink – please check and remove it"
+}
+# If the folder is missing, everything is fine (step 4d creates it). If "$U" does not exist yet
+# (first install), only the access probe is skipped – step 4d catches up on it.
+check_4d() {
+  [[ -e $REVIEWED_ROOT || -L $REVIEWED_ROOT ]] || return 0
+  [[ -d $REVIEWED_ROOT && ! -L $REVIEWED_ROOT && $(stat -c %U "$REVIEWED_ROOT") == "$SUDO_USER" ]] \
+    || abort "4d ✗ ABORT: $REVIEWED_ROOT is not a regular folder owned by $SUDO_USER" \
+               "check: ls -ld $REVIEWED_ROOT"
+  id "$U" &>/dev/null || return 0
+  # First make sure "sudo -u" works at all – otherwise an error would read as "no access"
+  sudo -u "$U" true || abort "4d ✗ ABORT: commands cannot be run as '$U' (sudo -u $U)"
+  if sudo -u "$U" test -r "$REVIEWED_ROOT" || sudo -u "$U" test -x "$REVIEWED_ROOT"; then
+    abort "4d ✗ ABORT: '$U' can read or enter $REVIEWED_ROOT ($(stat -c %A "$REVIEWED_ROOT"))" \
+            "fix: chmod 700 '$REVIEWED_ROOT' (and remove any ACL for $U: setfacl -x u:$U '$REVIEWED_ROOT')"
+  fi
+}
+
+# STEP 0 – is this script placed so that only root can change it?
+# The file and every folder above it are checked: owned by root, writable for nobody
+# else. Otherwise someone could swap the script before the next sudo.
+self_path=$(realpath -- "${BASH_SOURCE[0]}")
+p=$self_path
+while :; do
+  [[ $(stat -c %u "$p") == 0 && -z $(find "$p" -maxdepth 0 -perm /022) ]] \
+    || abort "0 ✗ ABORT: $p can be changed by someone other than root – but setup runs as root" \
+               "install first – ONLY from the reviewed copy, NEVER from /srv/claude-work –, then run from there:" \
+               "  cd /srv/claude-reviewed/claude-sandbox && git status --porcelain   # must be empty" \
+               "  sudo install -m 755 claude-box-setup claude-box-start claude-box-review /usr/local/bin/" \
+               "  sudo claude-box-setup" \
+               "no /srv/claude-reviewed yet? → FIRST INSTALL in the header of this script" \
+               "Debian/Ubuntu: /usr/local/bin is owned by root:staff (group-writable) – then install to" \
+               "/usr/sbin or: sudo chown root:root /usr/local/bin && sudo chmod 755 /usr/local/bin"
+  [[ $p == / ]] && break
+  p=$(dirname "$p")
+done
+
+[[ $EUID -eq 0 && -n ${SUDO_USER:-} && $SUDO_USER != root ]] \
+  || abort "Please run as a normal user like this: sudo $self_path"
+
+# Options:
+#   --update            build images without cache and with a fresh base image
+#   --usb-dfu VID:PID   the ONE USB device for 'claude-box-start --usb' (step 6b) –
+#                       VID:PID in bootloader/DFU mode, as lsusb shows it ("ID xxxx:yyyy")
+#   --usb-dfu off       remove the USB enablement
+#   without --usb-dfu   keep the existing enablement
+# Everything is checked here BEFORE setup changes anything.
+build_flags=()
+usb_arg=""       # empty = keep existing enablement; "off" = remove; otherwise VID:PID
+allowed="allowed: [--update] [--usb-dfu VID:PID|off]"
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --update)    build_flags=(--no-cache --pull=always) ;;
+    --usb-dfu)   [[ $# -ge 2 ]] || abort "--usb-dfu needs a value – $allowed"
+                 usb_arg=$2; shift; [[ -n $usb_arg ]] || abort "--usb-dfu needs a value – $allowed" ;;
+    --usb-dfu=*) usb_arg=${1#--usb-dfu=}; [[ -n $usb_arg ]] || abort "--usb-dfu needs a value – $allowed" ;;
+    *)           abort "Unknown option '$1' – $allowed" ;;
+  esac
+  shift
+done
+if [[ -n $usb_arg && $usb_arg != off ]]; then
+  usb_arg=${usb_arg,,}   # lsusb shows lowercase, udev compares as text – so store lowercase
+  [[ $usb_arg =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]] \
+    || abort "✗ ABORT: --usb-dfu '$usb_arg' is not a VID:PID (4 hex digits each, e.g. 2886:0045) and not 'off'"
+  # Only a notice, not an abort: if the VID:PID is currently plugged in as a USB hub (bDeviceClass 09),
+  # the udev rule (step 6b, hubs excluded) never applies, and 'start --usb' rejects hubs.
+  # Do not abort hard – the device may currently be unplugged or in a different mode.
+  # Read each file separately and fault-tolerantly (devices can disappear meanwhile).
+  for d in /sys/bus/usb/devices/*; do
+    vid=$(cat "$d/idVendor" 2>/dev/null) || continue
+    pid=$(cat "$d/idProduct" 2>/dev/null) || continue
+    dev_class=$(cat "$d/bDeviceClass" 2>/dev/null) || continue
+    if [[ $vid:$pid == "$usb_arg" && $dev_class == 09 ]]; then
+      echo "! Warning: $usb_arg is currently connected as a USB HUB ($d) – hubs are never"
+      echo "  passed through, the enablement does not apply to it. Correct VID:PID in DFU mode? (lsusb)"
+    fi
+  done
+fi
+
+# Check dependencies up front – otherwise setup only aborts midway,
+# when the user and sudoers rule have already been created
+for c in podman newuidmap newgidmap visudo loginctl ip getent stat awk find; do
+  command -v "$c" >/dev/null \
+    || abort "✗ ABORT: '$c' is missing" \
+               "Arch/CachyOS: sudo pacman -S podman" \
+               "Debian/Ubuntu: sudo apt install podman uidmap dbus-user-session aardvark-dns"
+done
+pv=$(podman --version | awk '{print $NF}')
+[[ $(printf '%s\n' "$PODMAN_MIN" "$pv" | sort -V | head -1) == "$PODMAN_MIN" ]] \
+  || abort "✗ ABORT: Podman $pv is too old, at least $PODMAN_MIN is required"
+
+# Check inbox folder and reviewed repos up front – otherwise setup would only abort in step
+# 4c/4d, when user, UID range, linger and working folder have already been created
+check_4c
+check_4d
+
+# Clean up temp files on abort too (error, Ctrl-C)
+tmp="" ctx=""
+trap 'rm -rf "$tmp" "$ctx"' EXIT
+
+# STEP 1 – dedicated user "claude"
+# Why: if Claude breaks out of the container, it is only this user on the host –
+# without password, without login shell, without sudo, only with its own group "claude"
+# (no supplementary groups like wheel or docker that grant root-like privileges).
+# It can however read everything on the host that is world-readable – hence step 4.
+# --create-home: Podman stores images and volumes in /home/claude/.local/share/containers
+id "$U" &>/dev/null || useradd --create-home --user-group --shell /usr/sbin/nologin "$U"
+# If "claude" already existed, check whether it really is that harmless
+[[ $(id -nG "$U") == "$U" ]] \
+  || abort "1 ✗ ABORT: '$U' is in additional groups: $(id -nG "$U")" \
+             "remove with: sudo gpasswd -d $U <group>"
+shell=$(getent passwd "$U" | cut -d: -f7)
+[[ $shell == */nologin || $shell == */false ]] \
+  || abort "1 ✗ ABORT: '$U' has the login shell $shell" \
+             "change with: sudo usermod -s /usr/sbin/nologin $U"
+# Some distros (Debian: HOME_MODE) create homes with 755 – then anyone could
+# browse the Podman storage of "claude", including the volume with Claude's login
+chome=$(getent passwd "$U" | cut -d: -f6)
+chmod 700 "$chome"
+echo "1 ✓ user '$U' present: $(id "$U"), $chome only for '$U'"
+
+# STEP 2 – UID range for the container (subuid/subgid)
+# Why: rootless Podman needs host UIDs that belong to no account for the
+# remaining UIDs in the container (e.g. 100000–165535). With keep-id (step 8),
+# container root is such a foreign UID; Claude itself (box, UID 1000) is the host user claude.
+# The ranges of different users must not overlap, otherwise their containers
+# share the same host UIDs. Arch useradd usually already adds a free
+# range; otherwise we take the first free one after all existing ones.
+for f in /etc/subuid /etc/subgid; do [[ -e $f ]] || install -m 644 /dev/null "$f"; done
+start=$(awk -F: '{e=$2+$3; if (e>m) m=e} END {print (m>100000 ? m : 100000)}' /etc/subuid /etc/subgid)
+grep -q "^$U:" /etc/subuid || usermod --add-subuids "$start-$((start + 65535))" "$U"
+grep -q "^$U:" /etc/subgid || usermod --add-subgids "$start-$((start + 65535))" "$U"
+for f in /etc/subuid /etc/subgid; do
+  # The check below would not cover all of several entries for claude
+  (( $(grep -c "^$U:" "$f") == 1 )) \
+    || abort "2 ✗ ABORT: '$U' has several entries in $f:" \
+               "$(grep "^$U:" "$f")" \
+               "reduce to one (sudoedit $f), then run setup again"
+  # awk exits with 1 if claude's range overlaps with another one
+  awk -F: -v u="$U" '$1==u {s=$2; e=$2+$3; next} {S[NR]=$2; E[NR]=$2+$3}
+    END {for (i in S) if (s < E[i] && S[i] < e) exit 1}' "$f" \
+    || abort "2 ✗ ABORT: range of '$U' in $f overlaps with another user:" \
+               "$(cat "$f")" \
+               "correct the entry of '$U' (sudoedit $f), then run setup again"
+done
+echo "2 ✓ subuid $(grep "^$U:" /etc/subuid | cut -d: -f2-), subgid $(grep "^$U:" /etc/subgid | cut -d: -f2-) – no overlap"
+
+# STEP 3 – enable "linger"
+# Why: normally /run/user/<uid> only exists while the user is logged
+# in. "claude" never logs in – linger starts its systemd user service
+# anyway (also after every reboot), and Podman needs its /run/user/<uid>.
+loginctl enable-linger "$U"
+uid=$(id -u "$U")
+for _ in {1..40}; do [[ -d /run/user/$uid ]] && break; sleep 0.25; done
+[[ -d /run/user/$uid ]] \
+  || abort "3 ✗ ABORT: /run/user/$uid is missing after 10 s" \
+             "check with: systemctl status user@$uid.service"
+# Podman only picks up changed subuid ranges after "migrate". But migrate stops
+# all running containers of "claude" – so only when no session is currently running.
+if [[ -z $(as_claude podman ps -q 2>/dev/null) ]]; then
+  as_claude podman system migrate >/dev/null 2>&1 || true
+  echo "3 ✓ linger active (/run/user/$uid)"
+else
+  echo "3 ✓ linger active (/run/user/$uid) – 'podman system migrate' skipped because Claude sessions are running"
+fi
+
+# STEP 4 – check whether "claude" can get into your home (this step changes nothing;
+# if so: abort with suggested fixes)
+# Why: some distros/installers create homes with 755 → every user (including "claude")
+# can read in it. The container does not see your home – this only protects
+# if Claude breaks out of the container. The check runs directly as "claude",
+# so permissions AND ACLs count.
+# r = list contents, x = change into it (already enough to read known files)
+# Not checked: other world-readable locations (/mnt, /srv, /run/media, …).
+home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+[[ -n $home && -d $home ]] || abort "4 ✗ ABORT: home of '$SUDO_USER' not found"
+# Otherwise a broken sudo would pass as "no access"
+sudo -u "$U" true || abort "4 ✗ ABORT: commands cannot be run as '$U' (sudo -u $U)"
+if sudo -u "$U" test -r "$home" || sudo -u "$U" test -x "$home"; then
+  mode=$(stat -c %a "$home")
+  abort "4 ✗ ABORT: '$U' can read or enter $home ($(stat -c %A "$home"))" \
+          "Fix – one of the two options, then run setup again:" \
+          "  a) lock out only '$U', all other permissions stay (ACL):" \
+          "       sudo setfacl -m u:$U:--- '$home'      undo: sudo setfacl -x u:$U '$home'" \
+          "  b) take access away from all other users:" \
+          "       chmod 700 '$home'                    undo: chmod $mode '$home'"
+fi
+echo "4 ✓ '$U' has no access to $home"
+
+# STEP 4b – shared working directory /srv/claude-work
+# Why: Claude should be able to work on YOUR files, but not in your home.
+# Solution: a dedicated folder $WORK_ROOT with one subfolder per project.
+# 'claude-box-start <project>' mounts $WORK_ROOT/<project> as /work in the container
+# (instead of the empty tmpfs). ACLs govern access from both sides:
+#   - Owner is "$U" (= container user box via keep-id, step 8), so that Claude
+#     in the container may write everything there.
+#   - A default ACL gives EVERY new file in it additional permissions for YOU
+#     ($SUDO_USER) AND for claude – no matter who creates it. That way you get at files
+#     Claude writes, and Claude (in the container) at files you put in.
+#     This also works in the container: keep-id maps box to the real UID of claude,
+#     and the kernel checks the ACL against that UID – so the ACL "u:claude" applies
+#     even if a file is owned by you.
+#   - o::--- : nobody else. Other locations under /srv stay untouched.
+# Limits: this is a DELIBERATELY shared area – no protection like your home.
+#   * Do not put secrets here (tokens, keys, private data).
+#   * If Claude breaks out of the container, it is host user claude and can read and change ALL
+#     projects under $WORK_ROOT, not just the one currently mounted.
+#   * Even WITHOUT an escape, the sandbox can change .git/config, hooks, .idea/ etc. in the project folder.
+#     Host programs that read those there (git, IDE, direnv) would otherwise execute them as
+#     YOU – rules for this and the reviewed folder: step 4d.
+#   Hence further: branch per session + review, no credentials (see idea collection).
+#   Host git never in the project folder; work only via bundle into $REVIEWED_ROOT (step 4d).
+command -v setfacl >/dev/null \
+  || abort "4b ✗ ABORT: 'setfacl' is missing (package 'acl') – needed for the shared working directory" \
+             "Arch/CachyOS: sudo pacman -S acl" \
+             "Debian/Ubuntu: sudo apt install acl"
+install -d -m 2770 "$WORK_ROOT"
+# Enforce owner/permissions even for an already existing folder (install -d does not change
+# either retroactively). setgid (2): new subfolders inherit the group "claude".
+chown "$U:$U" "$WORK_ROOT"
+chmod 2770 "$WORK_ROOT"
+# Access ACL (for the folder itself) and default ACL (for everything newly created in it).
+setfacl -m    "u:$U:rwx,u:$SUDO_USER:rwx" "$WORK_ROOT"
+setfacl -d -m "u::rwx,g::rwx,o::---,u:$U:rwx,u:$SUDO_USER:rwx,m::rwx" "$WORK_ROOT"
+echo "4b ✓ working directory $WORK_ROOT (owner $U, ACL for $U and $SUDO_USER)"
+
+# STEP 4c – shared, READ-ONLY inbox folder /srv/claude-work-inbox
+# Why: clipboard paste does not work in the container (no display/clipboard access),
+# and writing into a project folder while a session is running is not safe:
+# the sandbox can at any time create a symlink with the target name there, and your
+# 'cp'/'git bundle create' would then write AS YOU through the link (e.g. into ~/.bashrc).
+# That is why there is ONE shared inbox folder that 'claude-box-start' mounts READ-ONLY
+# in every session under /inbox. You put images, files and bundles for the box there
+# (bundles: claude-box-review send, under bundles/<project>/) and clean them up there –
+# the box cannot create anything in it, so also no symlink. Every session of every
+# project sees it (deliberately so).
+# It used to be called /srv/claude-work-images (mounted as /images); an existing old
+# folder is renamed here once.
+# Permissions mirror 4b, but read-only for claude:
+#   - The owner is YOU ($SUDO_USER): you write and clean up.
+#   - Access and default ACL give "$U" (= box in the container via keep-id) only r-x, i.e.
+#     read/enter, no write. The mount is additionally ':ro' – doubly secured.
+#   - o::--- : nobody else.
+# setfacl has already been checked in step 4b (runs immediately before).
+check_4c
+if [[ -e $OLD_INBOX_ROOT ]]; then
+  mv -T -- "$OLD_INBOX_ROOT" "$INBOX_ROOT"
+  echo "4c ✓ old images folder renamed: $OLD_INBOX_ROOT → $INBOX_ROOT"
+fi
+install -d -m 2750 "$INBOX_ROOT"
+# Group = login group of $SUDO_USER (form "name:"), NOT "$SUDO_USER:$SUDO_USER":
+# a group of the same name does not exist everywhere (e.g. primary "users") – otherwise
+# chown would abort under 'set -e', and the default ACL below governs access anyway.
+chown "$SUDO_USER:" "$INBOX_ROOT"
+chmod 2750 "$INBOX_ROOT"
+setfacl -m    "u:$U:rx" "$INBOX_ROOT"
+setfacl -d -m "u::rwx,g::rx,o::---,u:$U:rx,m::rx" "$INBOX_ROOT"
+echo "4c ✓ inbox folder $INBOX_ROOT (owner $SUDO_USER, claude read-only) → /inbox in every session"
+
+# STEP 4d – your reviewed repos: /srv/claude-reviewed (only you, no claude)
+# Why: in /srv/claude-work/<project> the sandbox can change EVERYTHING – files, git history,
+# .git/config and hooks. So nothing you trust may originate there. Your
+# trustworthy copy of every project lives here: you bring sandbox work in via git bundle
+# (claude-box-review), review and merge here, and INSTALL only from here.
+# This folder is never mounted into a container and gets no ACL for claude.
+# Rules for the host (apply to all project folders under $WORK_ROOT):
+#   - no host git and no host agent (not as claude / via sudo -u claude either) in
+#     $WORK_ROOT/<project> – as claude, planted configuration would run there OUTSIDE the
+#     container (without cap-drop, without proxy). Git protects you as yourself only as long as you
+#     do NOT add a safe.directory for $WORK_ROOT (not via the IDE button either).
+#   - never run 'git init'/'git clone' on the host into a project folder – git would trust
+#     a .git owned by you there.
+#   - .idea/, .vscode/, .envrc, Makefiles there are foreign: do not start run configs/tasks,
+#     no 'direnv allow', no 'make'. Editing files is fine.
+# Here only checking happens and – if missing – the empty folder is created (owned by you, 0700).
+if [[ ! -e $REVIEWED_ROOT && ! -L $REVIEWED_ROOT ]]; then
+  install -d -m 0700 -o "$SUDO_USER" -g "$(id -gn "$SUDO_USER")" "$REVIEWED_ROOT"
+  echo "4d + $REVIEWED_ROOT created – clone projects there (from your own copy, not from $WORK_ROOT)"
+fi
+check_4d
+echo "4d ✓ reviewed repos in $REVIEWED_ROOT (only $SUDO_USER, no access for $U)"
+
+# STEP 5 – starting without password (sudoers rule)
+# Why: 'start' runs Podman as "claude" (sudo -u claude env …). The rule
+# allows you to run ARBITRARY commands as "claude" without a password (via env) –
+# but never as root. You only become a weaker user that way.
+# Residual risk: any program running as you can also get at Claude's login in the volume this way.
+# (A wrapper that only allows certain Podman commands does not help against that: whoever
+# may start Claude can also ask Claude to print the login.)
+# use_pty: commands as "claude" get their own terminal and cannot inject
+# keystrokes into yours (TIOCSTI). Default anyway from sudo 1.9.14 on.
+# visudo -c checks the rule first: a broken sudoers file could cripple sudo.
+rule="$SUDO_USER ALL=($U) NOPASSWD: $(command -v env)"
+tmp=$(mktemp)
+printf '%s\n' "Defaults>$U use_pty" "$rule" > "$tmp"
+visudo -cf "$tmp" >/dev/null || abort "5 ✗ ABORT: sudoers rule invalid – nothing changed"
+install -m 440 "$tmp" /etc/sudoers.d/claude-box
+echo "5 ✓ /etc/sudoers.d/claude-box: $rule (with use_pty)"
+
+# STEP 6 – prepare the network filter (internal network + proxy settings)
+# Why: without a filter the container reaches the whole internet AND your LAN.
+# Layout:
+#   Claude container ──(network "claude-intern", --internal: no route outside)──▶
+#   proxy container (tinyproxy) ──▶ internet, but only to hostnames from the list
+# A program that ignores the proxy simply gets nowhere.
+# Limits: the proxy only sees the hostname, not the content. Every allowed
+# domain remains a possible channel for data exfiltration.
+# The files are owned by root – Claude cannot change them. Existing files (possibly
+# adapted by you) are not overwritten – except $CONF/net, which is generated from the
+# variables above and read by 'start'.
+# DNS: in the internal network there is NO DNS server (--disable-dns). Claude reaches the
+# proxy via a fixed IP, and DNS cannot serve as a channel for data exfiltration.
+# Only the proxy resolves names – via the server in $CONF/dns ("auto": determined anew
+# at every start, so it also fits after a network change on the laptop).
+# Why not Podman's built-in DNS (aardvark-dns)? In an internal network it deliberately
+# answers no external names – not even for the proxy attached to this network.
+# Fixed IPs and --disable-dns only exist with the netavark network backend, not with the
+# old CNI (some Debian upgrades).
+backend=$(as_claude podman info --format '{{.Host.NetworkBackend}}')
+[[ $backend == netavark ]] \
+  || abort "6 ✗ ABORT: Podman uses the network backend '$backend', netavark is required" \
+             "Debian/Ubuntu: sudo apt install netavark, then as claude: podman system reset"
+# Set owner and permissions even for an already existing folder – install -d
+# does not change the owner of an existing folder. If it were writable for you,
+# you (or a program running as you) could swap the allowlist.
+install -d -m 755 "$CONF"
+chown root:root "$CONF"; chmod 755 "$CONF"
+cat > "$CONF/net" <<EOF
+# Generated by claude-box-setup and overwritten on every run – do not change here,
+# but at the top of claude-box-setup (then run setup again).
+NET=$NET
+NET_SUBNET=$NET_SUBNET
+PROXY_IP=$PROXY_IP
+EOF
+if [[ ! -e $CONF/dns ]]; then
+  cat > "$CONF/dns" <<'EOF'
+# DNS server the proxy uses to resolve names. Only the proxy uses it – in Claude's
+# network there is no DNS server.
+#   auto   determine at every start: first IPv4 server from /etc/resolv.conf
+#          (or behind systemd-resolved), otherwise your gateway
+#   or a fixed IP, e.g. 192.168.1.1
+auto
+EOF
+fi
+dns=$(entries "$CONF/dns" | head -1 | tr -d '[:space:]')
+[[ $dns == auto || $dns =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || $dns =~ ^[0-9a-fA-F]*:[0-9a-fA-F:]*$ ]] \
+  || abort "6 ✗ ABORT: $CONF/dns contains neither 'auto' nor an IP: '$dns'"
+if [[ ! -e $CONF/allowed-domains ]]; then
+  cat > "$CONF/allowed-domains" <<'EOF'
+# Hostnames Claude may reach via the proxy – one per line, wildcards (*) allowed
+# (e.g. *.example.com). HTTPS only on port 443; unencrypted HTTP to an
+# allowed domain, on the other hand, works on any port.
+# Careful with *: if a name below it resolves to a LAN address, Claude reaches
+# the LAN through it – the proxy only checks the name, not the address behind it.
+# The proxy only checks the name in CONNECT, not the TLS name (SNI): if an
+# allowed domain sits behind a CDN, other sites of the same CDN may be
+# reachable through it.
+# Takes effect at the next 'claude-box-start' (if the proxy is still running, it is reused –
+# then end all Claude sessions first).
+# Every domain where data can be stored is also a channel for data exfiltration.
+# Do not add example.com: the self-test uses it to check that the filter blocks.
+
+# Claude Code – API and login
+api.anthropic.com
+claude.ai
+console.anthropic.com
+platform.claude.com
+EOF
+fi
+if [[ ! -e $CONF/forwards ]]; then
+  cat > "$CONF/forwards" <<EOF
+# Forwards to individual devices in the LAN (TCP) – one per line:
+#   PORT   TARGET:PORT
+# Claude then reaches the device as PROXY_IP:PORT (the proxy, see $CONF/net;
+# when this file was created: $PROXY_IP) – and nothing else in the LAN.
+# Warning: Claude can SEND commands to the device through this, not just read
+# (with SCPI e.g. change settings or reset the device).
+# PORT: 1024–65535 and not 8888 (socat runs as "nobody", 8888 is the proxy).
+# 'start' checks every line and aborts on errors (target PORT may be anything).
+#
+# Example measuring instrument with SCPI:
+# 5025   192.168.1.50:5025
+EOF
+fi
+# Force root as owner of all four files – including already existing ones (which are
+# not overwritten above). Only then may 'start' trust them: they are the
+# network policy, and neither you nor Claude may be able to change them.
+chown root:root "$CONF/allowed-domains" "$CONF/forwards" "$CONF/dns" "$CONF/net"
+chmod 644 "$CONF/allowed-domains" "$CONF/forwards" "$CONF/dns" "$CONF/net"
+# Internal network: containers in it reach each other, but nothing outside.
+# If it already exists with different settings (e.g. old version with DNS), recreate it.
+expected="true false $NET_SUBNET"   # internal, no DNS, address range
+if as_claude podman network exists "$NET"; then
+  actual=$(as_claude podman network inspect -f '{{.Internal}} {{.DNSEnabled}} {{range .Subnets}}{{.Subnet}}{{end}}' "$NET")
+  if [[ $actual != "$expected" ]]; then
+    as_claude podman network rm "$NET" >/dev/null \
+      || abort "6 ✗ ABORT: network '$NET' must be recreated but is in use" \
+                 "end all Claude sessions first, then run setup again"
+  fi
+fi
+as_claude podman network exists "$NET" \
+  || as_claude podman network create --internal --disable-dns --subnet "$NET_SUBNET" "$NET" >/dev/null
+echo "6 ✓ network '$NET' ($NET_SUBNET, internal, without DNS), proxy DNS: $dns, settings in $CONF/"
+
+# STEP 6b – enable ONE USB device for 'claude-box-start --usb' (udev rule)
+# Why: for reverse engineering, Claude must talk to a microcontroller's bootloader via
+# libusb/dfu-util. Without --usb the container still sees NO device.
+# Layout:
+#   - $UDEV_RULE gives the device node /dev/bus/usb/BBB/DDD of exactly this VID:PID to the
+#     user "$U" (0600) – in the container that is box (keep-id). Deliberately OWNER instead of group:
+#     groups cannot be mapped reliably through the user namespace.
+#     Hubs (bDeviceClass 09) are excluded – a hub would give access to further devices.
+#   - $CONF/usb-dfu (root-owned) tells 'start' which VID:PID it may pass through. 'start'
+#     never accepts a path from the caller, but looks up the device itself in sysfs.
+# WARNING: with --usb Claude can flash arbitrary firmware onto this device (intended) – and
+# flashed firmware can make the device re-enumerate on the host as keyboard/storage/network adapter
+# (BadUSB, see header). The rule matches VID:PID only on plug-in and blocks only hubs.
+# Which VID:PID? '--usb-dfu VID:PID' sets it, '--usb-dfu off' removes rule and
+# enablement, without --usb-dfu the existing one from $CONF/usb-dfu stays (rule is rewritten).
+UDEV_RULE=/etc/udev/rules.d/71-claude-box-dfu.rules
+# Read the existing VID:PID – to keep it and because udev must also reset its node
+# (otherwise an old device still plugged in would keep the owner "$U" until unplugged)
+old=""
+if [[ -e $CONF/usb-dfu ]]; then
+  old=$(entries "$CONF/usb-dfu" | head -1 | tr -d '[:space:]')
+  # Broken file: do not silently discard it (that would remove the enablement unnoticed), but
+  # abort clearly – unless the call sets a new value anyway
+  [[ $old =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]] || {
+    [[ -n $usb_arg ]] \
+      || abort "6b ✗ ABORT: $CONF/usb-dfu does not contain a valid VID:PID: '$old'" \
+                 "set a new value with --usb-dfu VID:PID or remove with --usb-dfu off"
+    old=""
+  }
+fi
+case $usb_arg in
+  "")  USB_DFU=$old ;;      # keep (on first install: no enablement)
+  off) USB_DFU="" ;;
+  *)   USB_DFU=$usb_arg ;;
+esac
+if [[ -n $USB_DFU || -e $UDEV_RULE || -e $CONF/usb-dfu ]]; then
+  command -v udevadm >/dev/null || abort "6b ✗ ABORT: 'udevadm' is missing (systemd-udev)"
+  if [[ -n $USB_DFU ]]; then
+    # Write to temp files first, then root-owned to the destination (like sudoers in step 5)
+    rm -f -- "$tmp"   # temp file from step 5 (otherwise it would be left behind)
+    tmp=""            # if mktemp fails, the EXIT trap does not point to an old path
+    tmp=$(mktemp)
+    printf '%s\n' \
+      "# Generated by claude-box-setup – do not change here, but: sudo claude-box-setup --usb-dfu VID:PID|off" \
+      "# Gives ONLY this one VID:PID to user $U (= box in the container, keep-id), no hubs." \
+      "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"${USB_DFU%:*}\", ATTR{idProduct}==\"${USB_DFU#*:}\", ATTR{bDeviceClass}!=\"09\", OWNER=\"$U\", MODE=\"0600\"" \
+      > "$tmp"
+    install -m 644 -o root -g root "$tmp" "$UDEV_RULE"
+    printf '%s\n' \
+      "# Generated by claude-box-setup – do not change here, but: sudo claude-box-setup --usb-dfu VID:PID|off" \
+      "# The ONE VID:PID that 'claude-box-start --usb' may pass through." \
+      "$USB_DFU" > "$tmp"
+    install -m 644 -o root -g root "$tmp" "$CONF/usb-dfu"
+  else
+    rm -f -- "$UDEV_RULE" "$CONF/usb-dfu"
+  fi
+  # Reload rules and have only the nodes of the old and new VID:PID reset
+  udevadm control --reload
+  for v in $old $USB_DFU; do
+    udevadm trigger --subsystem-match=usb --attr-match=idVendor="${v%:*}" --attr-match=idProduct="${v#*:}"
+  done
+  udevadm settle --timeout=10 || true
+  if [[ -n $USB_DFU ]]; then
+    echo "6b ✓ USB: only $USB_DFU enabled ($UDEV_RULE, $CONF/usb-dfu) – usable with 'claude-box-start --usb'"
+  else
+    echo "6b ✓ USB: no enablement (rule and $CONF/usb-dfu removed)"
+  fi
+else
+  echo "6b ✓ USB: no enablement (enable with: sudo claude-box-setup --usb-dfu VID:PID)"
+fi
+
+# Build images (part of setup, but already runs as "claude", not as root)
+# They end up in the Podman storage of "claude" – root does not see them, 'start' (as claude) does.
+# mktemp -d creates the folder with 700 for root → 755/644 so that "claude" can read it.
+
+# Proxy image: Alpine with tinyproxy (filter by hostname) and socat (for forwards).
+# Bump the Alpine version regularly – tinyproxy is the only part processing foreign
+# network traffic, and security updates only exist for supported versions.
+ctx=$(mktemp -d); chmod 755 "$ctx"
+cat > "$ctx/Containerfile" <<'EOF'
+FROM docker.io/library/alpine:3.22
+RUN apk add --no-cache tinyproxy socat
+COPY tinyproxy.conf /etc/tinyproxy/tinyproxy.conf
+COPY entrypoint.sh /entrypoint.sh
+# Runs as nobody – needs no privileges (ports > 1024)
+USER nobody
+ENTRYPOINT ["/bin/sh", "/entrypoint.sh"]
+EOF
+cat > "$ctx/tinyproxy.conf" <<EOF
+Port 8888
+Listen 0.0.0.0
+Timeout 600
+LogLevel Notice
+# Only clients from the internal network – not other containers in the default network "podman"
+Allow $NET_SUBNET
+# Only hostnames from the list (mounted as /etc/tinyproxy/filter at start)
+FilterDefaultDeny Yes
+FilterType fnmatch
+Filter "/etc/tinyproxy/filter"
+# HTTPS tunnel (CONNECT) only to port 443
+ConnectPort 443
+EOF
+cat > "$ctx/entrypoint.sh" <<'EOF'
+# Start forwards from /forwards (format: PORT TARGET:PORT, checked by 'start'),
+# then the proxy. socat only listens in the internal network ($PROXY_IP), not in the default network.
+: "${PROXY_IP:?PROXY_IP is missing}"
+grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' /forwards 2>/dev/null |
+while read -r port target; do
+  echo "Forward $PROXY_IP:$port → $target"
+  socat TCP-LISTEN:"$port",bind="$PROXY_IP",fork,reuseaddr TCP:"$target" &
+done
+exec tinyproxy -d -c /etc/tinyproxy/tinyproxy.conf
+EOF
+chmod 644 "$ctx"/*
+as_claude podman build "${build_flags[@]}" -t "$PROXY_IMAGE" "$ctx"
+rm -rf "$ctx"
+echo "  ✓ image $PROXY_IMAGE built"
+
+# Claude image: a Debian with Claude Code, git and dfu-util in it
+ctx=$(mktemp -d); chmod 755 "$ctx"
+cat > "$ctx/Containerfile" <<'EOF'
+FROM docker.io/library/debian:bookworm-slim
+# dfu-util + libusb: for 'claude-box-start --usb' (bootloader in DFU mode). Without --usb
+# there is no device in the container – the programs then have no effect.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git \
+      dfu-util libusb-1.0-0 \
+ && rm -rf /var/lib/apt/lists/*
+# Normal user in the container (UID 1000); Claude never runs as root
+RUN useradd -m -u 1000 box
+# Git identity for commits created IN the container: the email address claude@jonolt.eu is only a
+# COSMETIC default, NOT a provenance or security boundary. Code in the sandbox can freely forge the
+# author (git -c user.email=…, GIT_AUTHOR_EMAIL/GIT_COMMITTER_EMAIL, or
+# change .git/config in the writable /work) and thereby pose as host-side (git@jonolt.eu).
+# Before installing, therefore ALWAYS review the ENTIRE commit range of a sandbox branch
+# (git diff/log master..<branch>, ALL authors) – never filter via 'git log --author=…'
+# – and do so in /srv/claude-reviewed/<project> after 'claude-box-review', never via
+# host git in the project folder (there the sandbox-changeable .git/config and hooks would apply).
+# Real provenance could only be stamped host-side at fetch/publish.
+# --system writes /etc/gitconfig: baked into the image, read-only, survives the cleaning of
+# /home/box (box-entry only affects the home). Change here if your identity is different.
+RUN git config --system user.name "jonolt" \
+ && git config --system user.email "claude@jonolt.eu"
+# Install Claude Code. The binary goes to /usr/local/bin instead of the home:
+# /home/box later is a volume that is only populated from the image on first start
+# – a binary there would never be renewed on image updates.
+# Download into a file first, then run it: with "curl | bash" a download
+# error would go unnoticed (the pipe's exit code is bash's). --version checks at the end
+# whether the binary really runs.
+RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install.sh \
+ && HOME=/tmp/i bash /tmp/install.sh \
+ && install -m 755 "$(readlink -f /tmp/i/.local/bin/claude)" /usr/local/bin/claude \
+ && rm -rf /tmp/i /tmp/install.sh \
+ && claude --version
+# Fixed rules that settings in the home cannot weaken (the system in the
+# container is read-only, Claude cannot change the file)
+COPY managed-settings.json /etc/claude-code/managed-settings.json
+# Cleans up the home at start, except for the login
+COPY box-entry /usr/local/bin/box-entry
+# The system in the container is read-only – a self-update would fail.
+# Updates only by rebuilding the image.
+# No telemetry/error reports: the proxy blocks these destinations anyway.
+ENV DISABLE_AUTOUPDATER=1 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+USER box
+ENTRYPOINT ["/usr/local/bin/box-entry"]
+CMD ["claude"]
+EOF
+cat > "$ctx/managed-settings.json" <<'EOF'
+{
+  "allowManagedHooksOnly": true,
+  "allowManagedPermissionRulesOnly": true,
+  "allowedMcpServers": []
+}
+EOF
+cat > "$ctx/box-entry" <<'EOF'
+#!/bin/sh
+# Clean the home (everything except the login) when 'start' sets BOX_WIPE=1 – it does that
+# only for the FIRST session of a batch (counter 0->1). Otherwise a session (e.g. hijacked
+# via prompt injection) could leave hooks, permissions, MCP servers, .bashrc or CLAUDE.md
+# behind that take effect in a later session. Further concurrent sessions
+# (BOX_WIPE=0) share the same home and leave it untouched; 'start --recover' also sets
+# 0 to deliberately keep leftovers of an earlier session.
+# Kept: ~/.claude/.credentials.json (login) and ~/.claude.json (account, onboarding).
+# MCP servers, hooks and permissions in ~/.claude.json are locked by managed-settings.json.
+set -eu
+cd /home/box
+if [ "${BOX_WIPE:-0}" = 1 ]; then
+  # Symlinks at these locations could point elsewhere – remove them
+  for f in .claude .claude.json .claude/.credentials.json; do
+    if [ -L "$f" ]; then rm -f -- "$f"; fi
+  done
+  find . -mindepth 1 -maxdepth 1 ! -name .claude ! -name .claude.json -exec rm -rf -- {} +
+  if [ -d .claude ]; then
+    find .claude -mindepth 1 -maxdepth 1 ! -name .credentials.json -exec rm -rf -- {} +
+  fi
+fi
+# Change into the empty working directory. The 'cd /home/box' above (needed for cleaning up)
+# would otherwise override the -w /work from 'start', and Claude would run in the persistent
+# home volume instead of the short-lived /work tmpfs (without size limit and without noexec).
+cd /work
+exec "$@"
+EOF
+chmod 644 "$ctx/Containerfile" "$ctx/managed-settings.json"
+chmod 755 "$ctx/box-entry"
+as_claude podman build "${build_flags[@]}" -t "$IMAGE" "$ctx"
+version=$(as_claude podman run --rm --pull=never --network none --entrypoint claude "$IMAGE" --version)
+echo "  ✓ image $IMAGE built (Claude Code $version). Start with: claude-box-start"

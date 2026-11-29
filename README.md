@@ -1,0 +1,92 @@
+# claude-box
+
+A rootless-Podman security sandbox for running [Claude Code](https://claude.com/claude-code)
+on your own machine with reduced blast radius: dropped Linux capabilities, a read-only
+container root, no new privileges, a user namespace mapped to an unprivileged account, and
+**allowlist-only** network egress through a filtering proxy.
+
+> **Status:** This is a defense-in-depth harness, **not a security certification.** The
+> scripts have been statically reviewed by three independent models (Gemini, ChatGPT, and
+> Claude) and pass `bash -n` + `shellcheck`, but runtime/adversarial integration testing on a
+> target host is still pending. Treat the isolation as *useful hardening*, not a proven
+> escape-proof boundary. The scripts are commented in German.
+
+## What's in here
+
+| File | Role |
+|---|---|
+| `claude-box-setup` | **Root** installer. Creates the work/inbox/reviewed directories with the right ownership and modes, builds the container image, writes the root-owned policy files, and (optionally) installs the USB-DFU udev rule. Run with `sudo`. |
+| `claude-box-start` | **Unprivileged** launcher. Starts the hardened container for one project, brings up the filtering proxy, and enforces the locks. Run as your normal user. |
+| `claude-box-review` | The git **hand-off / review** tool that moves work across the trust boundary (see *Threat model → A0* below) without ever letting the host git trust sandbox-controlled config or hooks. |
+
+## Isolation controls
+
+- **Rootless Podman** — the container runs as an unprivileged user; no root daemon.
+- `--cap-drop=ALL` — no Linux capabilities.
+- `--security-opt=no-new-privileges` — no setuid privilege escalation inside.
+- `--read-only` root filesystem — only explicit mounts are writable.
+- `--userns=keep-id:uid=1000,gid=1000` — stable unprivileged mapping to the host account.
+- **Resource limits** — memory and process caps (CPU/disk quotas are a known gap; see below).
+- **Locking** — a global `--usb` lock, a per-project lock, a start lock, and a session lock,
+  all closed before the container/proxy are handed control so they can't leak in.
+
+## Network model (default-deny egress)
+
+The container has no direct route to the Internet or the LAN. All egress goes through a
+hostname-filtering proxy with an explicit allowlist; everything else is denied. A successful
+Claude API self-test on start confirms the *allowed* path works — it does **not** prove that
+all prohibited destinations are blocked. Network-layer (nftables) enforcement of
+metadata/LAN/rebinding protection is the intended next step, so that a compromised proxy
+still can't reach the host network.
+
+## Filesystem model
+
+- Only the **one selected project** is mounted into the container (at `/work`).
+- A read-only `/inbox` carries images, files, and hand-off bundles *into* the sandbox.
+- The sandbox account cannot create, rename, or replace sibling project entries.
+
+## Threat model — A0: the host-git trust boundary
+
+The central, non-obvious risk this project is built around:
+
+> **Host git must never trust a repository the sandbox can write.** A `.git/config` or a hook
+> under the sandbox's control can run arbitrary code **as your human user** the moment you run
+> an ordinary `git` command in that directory (`core.fsmonitor`, `core.pager`, `core.sshCommand`,
+> `diff.external`, `filter.*`, `textconv`, hooks, …). No container escape is required.
+
+Mitigation, enforced by `claude-box-review`:
+
+- The host **never** runs `git` inside the sandbox work tree. A **trusted** copy lives in a
+  separate directory the sandbox account cannot read or enter (`0700`).
+- Work crosses the boundary as a **`git bundle`** (data-only — no config, no hooks), fetched
+  into a quarantine with object-integrity checks, inspected (symlinks, submodules, binaries,
+  and dangerous paths are flagged), and only merged after you approve the exact commit hash.
+- **Never `git push` into the sandbox repo** — that runs `receive-pack` and hooks there.
+
+## Workflow (human-gated)
+
+1. Claude Code works inside the sandbox and proposes commits.
+2. You hand the work out via `claude-box-review` (bundle → quarantine → review).
+3. **You** review the full diff and run `sudo claude-box-setup` to install — never merge or
+   install from inside the sandbox.
+
+## USB-DFU passthrough (optional, off by default)
+
+An optional mode passes a single USB device through for firmware (DFU) work. It is **disabled
+by default** and gated by a root-owned policy. **Residual risk:** USB firmware can re-enumerate
+a device as a keyboard/storage/network interface (BadUSB); VID:PID alone is not a safety
+guarantee. Mitigating that is a host-side decision (e.g. USBGuard, a disposable host) and is
+out of scope for these unprivileged scripts.
+
+## Known gaps
+
+- CPU and persistent-disk quotas are not yet enforced.
+- Egress is hostname-allowlisted at the proxy; network-layer (nftables) enforcement is planned.
+- No runtime/adversarial integration test suite yet.
+
+## Reviewing this repo
+
+If you're reviewing the scripts, the highest-value things to scrutinize are: the project-path
+boundary in `claude-box-start` (no symlink/parent-swap escape into another host dir), the
+egress enforcement (allowlist is not an IP policy), and the A0 hand-off in `claude-box-review`
+(no path by which sandbox-controlled git config or hooks can execute on the host).

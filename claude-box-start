@@ -1,0 +1,539 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  claude-box-start – start Claude in the smallest possible sandbox (without root)
+#
+#  Prerequisite: once  sudo claude-box-setup
+#  Usage:                   claude-box-start             (empty, ephemeral /work)
+#                           claude-box-start PROJECT     (/srv/claude-work/PROJECT as /work)
+#                           claude-box-start --recover [PROJECT]  (do NOT clean home, see below)
+#                           claude-box-start --usb [PROJECT]      (pass through ONE USB device, see below)
+#  PROJECT is a subfolder under /srv/claude-work (setup step 4b); if it is missing, it
+#  is created. You and Claude share this folder (ACL) – none of your other files.
+#  Everything in it (including .git/config, hooks, .idea/) can be changed by the sandbox: on the host, do not use
+#  git, agents or IDE run configs there; reviewing, merging and installing happen only
+#  in /srv/claude-reviewed/<project> (setup step 4d, hand-off via claude-box-review).
+#  Starts the proxy first (step 7), then Claude (step 8).
+#  On first start Claude asks for login; it stays stored in the volume.
+#  Several sessions at the same time work; they share the proxy and home volume. The
+#  first session of a batch cleans the home (login stays); --recover leaves it in place
+#  to rescue leftovers of an earlier (possibly crashed) session.
+#
+#  --usb (only on request, without it everything stays as before): passes through EXACTLY ONE USB device –
+#  the one with the VID:PID from $CONF/usb-dfu (created by setup, step 6b; only root can
+#  change it). 'start' never accepts a path; it looks up the node /dev/bus/usb/BBB/DDD
+#  itself in sysfs and passes through only that one – never all of /dev/bus/usb, never a hub.
+#  WARNING: with --usb, Claude can flash arbitrary firmware onto this microcontroller.
+#  That is intended for reverse engineering; protection comes from the scope (one device,
+#  only on request, VID:PID set by root), not from a ban.
+#  FURTHER-REACHING DANGER (BadUSB): flashed firmware can make the device re-enumerate on the HOST
+#  – as a keyboard (keystroke injection), mass storage, or USB network adapter (bypassing
+#  the proxy). The sandbox (cap-drop, read-only, internal network) does NOT protect against this, because
+#  the device is then attached to the host. Only point it at a real bootloader, treat the device afterwards as
+#  untrusted; host-side hardening (usbguard) see claude-box-setup.
+#  The device must already be plugged in in bootloader/DFU mode at start (otherwise abort).
+#  If it re-enumerates during the session (e.g. reset after flashing, switching
+#  app ↔ DFU), it gets a new node that the container does not see – then
+#  end the session and start again.
+#
+#  Passing in images/files: clipboard paste does not work in the container. Put images,
+#  files and bundles on the host under /srv/claude-work-inbox (setup step 4c) –
+#  every session sees them READ-ONLY under /inbox. Clean up there as well.
+#  Do NOT write directly into a project folder while a session is running there: the
+#  sandbox can at any time create a symlink with the target name, through which your 'cp' then
+#  writes as YOU. Without a running session of the project (or with 'cp --remove-destination')
+#  it is fine.
+# =============================================================================
+set -euo pipefail   # abort immediately on any error instead of carrying on
+
+U=claude                              # the sandbox user
+IMAGE=localhost/claude-box            # name of the container image
+PROXY_IMAGE=localhost/claude-box-proxy  # image for the network filter (proxy)
+PROXY=claude-box-proxy                # name of the proxy container
+CONF=/etc/claude-box                  # proxy settings (only root may change them)
+WORK_ROOT=/srv/claude-work            # shared working directory (setup step 4b)
+INBOX_ROOT=/srv/claude-work-inbox     # shared, read-only inbox folder (setup step 4c)
+OLD_INBOX_ROOT=/srv/claude-work-images  # old name (only for the notice below)
+# Limits for the Claude container – against fork bombs and full RAM on the host
+MEMORY=4g                             # RAM (counts /tmp too; an ephemeral /work without
+                                      # project name as well – a mounted project folder
+                                      # on the other hand lives on disk, not in RAM)
+PIDS=512                              # processes
+WORK_SIZE=2g                          # size of the ephemeral /work (only without project name)
+
+# Helper: run a command as user "claude" (explanation: claude-box-setup).
+# -n: never ask for a password – if the sudoers rule is missing, better abort clearly.
+# 6>&- 7>&- 8>&- 9>&-: do not pass the locks (USB lock and project lock see below, proxy locks see step 7)
+# on to Podman – otherwise e.g. the proxy (runs with -d) would hold them forever, or
+# the container itself. They are held only by this script until it ends.
+as_claude() {
+  local uid; uid=$(id -u "$U")
+  ( cd /tmp && sudo -n -u "$U" -H -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@" ) 6>&- 7>&- 8>&- 9>&-
+}
+
+# Abort with message
+abort() { echo "$1"; shift; for z in "$@"; do echo "    $z"; done; exit 1; }
+setup_missing() { abort "$1 – first: sudo claude-box-setup"; }
+
+# Use policy files (and $CONF itself) only if root alone can change them: owner
+# root, NOT writable for group/others (same rule as setup step 0), no symlink,
+# and of the expected kind (f = file, d = directory). Root-owned alone is not enough – a
+# 0666 file owned by root could be changed by anyone. Setup creates them with 644 or 755.
+root_policy() {
+  local kind=$1 p=$2
+  [[ ! -L $p && -r $p && $(stat -c %u "$p") == 0 && -z $(find "$p" -maxdepth 0 -perm /022) ]] \
+    && { [[ $kind == f && -f $p ]] || [[ $kind == d && -d $p ]]; }
+}
+
+# Lines of a settings file without comments and blank lines (empty is not an error)
+entries() { grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$1" || true; }
+
+# Options and optional project name
+recover=0        # do NOT clean home – keep leftovers of an earlier session
+project=""       # empty = ephemeral /work as before; otherwise /srv/claude-work/<project>
+usb=0            # 1 = pass through the one USB device from $CONF/usb-dfu
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --recover) recover=1 ;;
+    --usb)     usb=1 ;;
+    -*)        abort "Unknown option '$1' – allowed: [--recover] [--usb] [PROJECT]" ;;
+    *)         [[ -z $project ]] || abort "Only one project name allowed (already '$project', then '$1')"
+               project=$1 ;;
+  esac
+  shift
+done
+# Check the project name strictly – it becomes a path component $WORK_ROOT/<project>. No
+# '/' (no subpath, no absolute path), no '..', must not start with '.' or '-'
+# (so it is never read as an option and cannot break out of $WORK_ROOT).
+# At most 64 characters: the name is also part of the lock file name (claude-box.projekt.<name>.lock);
+# from about 232 characters on, opening would otherwise fail with a cryptic "File name too long".
+if [[ -n $project ]]; then
+  [[ $project =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ && $project != *..* ]] \
+    || abort "✗ ABORT: invalid project name '$project'" \
+               "allowed: letters, digits, dot, _ and - (no '/', must not start with '.' or '-')"
+  (( ${#project} <= 64 )) \
+    || abort "✗ ABORT: project name too long (${#project} characters, at most 64)"
+fi
+
+# Check up front so errors are understandable instead of cryptic Podman messages
+[[ $EUID -ne 0 ]]       || abort "Please run without sudo: $0"
+[[ -t 0 && -t 1 ]]      || abort "Please run in a terminal (Claude is interactive)"
+
+# Clearly mark the terminal window as a sandbox (OSC 0 = window/tab title). Shell-independent;
+# on a fish host, fish overwrites the title again by itself at the next prompt.
+# (More reliable than an escape code, in case Claude Code overwrites the title, is a
+# dedicated terminal profile with a striking background color – a matter for the terminal, not here.)
+# Only after the checks above – the TTY check there also ensures that the output
+# is a terminal (otherwise the escape code would end up in pipes and log files).
+# (The project name has already been strictly checked above.)
+printf '\033]0;🔒 SANDBOX%s\007' "${project:+ – $project}"
+for c in flock ip awk stat sed find; do
+  command -v "$c" >/dev/null || abort "✗ ABORT: '$c' is missing"
+done
+id "$U" &>/dev/null     || setup_missing "User '$U' is missing"
+# NET, NET_SUBNET, PROXY_IP – written by setup; only source it if root alone can change it (and
+# $CONF) – otherwise "source" would execute foreign code
+root_policy d "$CONF" || setup_missing "$CONF is missing or not writable by root only"
+root_policy f "$CONF/net" || setup_missing "$CONF/net is missing or not writable by root only"
+# shellcheck source=/dev/null
+source "$CONF/net"
+# Only the user who last ran 'sudo claude-box-setup' is in the
+# sudoers rule (it is overwritten on every setup). So only ONE
+# host user can ever start sessions – others fail here. Several sessions of this one
+# user share the same proxy via the locks below.
+as_claude true 2>/dev/null || setup_missing "sudoers rule is missing (sudo would ask for the password)"
+as_claude podman image exists "$IMAGE" || setup_missing "Image $IMAGE is missing"
+as_claude podman image exists "$PROXY_IMAGE" || setup_missing "Image $PROXY_IMAGE is missing"
+as_claude podman network exists "$NET" || setup_missing "Network $NET is missing"
+# All four files must be owned by root alone and writable by root only (not just
+# net) – they are the network policy;
+# 'start' would otherwise silently trust a non-root-owned file.
+for f in "$CONF/allowed-domains" "$CONF/forwards" "$CONF/dns"; do
+  root_policy f "$f" || setup_missing "$CONF/ incomplete or not writable by root only: $f"
+done
+[[ $(as_claude podman network inspect -f '{{.Internal}} {{.DNSEnabled}} {{range .Subnets}}{{.Subnet}}{{end}}' "$NET") \
+   == "true false $NET_SUBNET" ]] \
+  || setup_missing "Network $NET is not internal, has DNS, or has a different address range than $NET_SUBNET"
+
+# --usb: find the ONE allowed device. The VID:PID comes only from $CONF/usb-dfu (root-owned,
+# like the network policy), the node only from sysfs – never from the caller.
+# find_usb sets usb_node=/dev/bus/usb/BBB/DDD or aborts. It runs twice: here
+# (early, before the proxy – understandable error) and directly before 'podman run' (the device
+# could have re-enumerated during the self-test).
+find_usb() {
+  local d found=() name vid pid dev_class
+  for d in /sys/bus/usb/devices/*; do
+    # Only devices have idVendor/idProduct (interfaces like 1-1:1.0 do not). Read each file separately
+    # and fault-tolerantly: a $(<file) on a device just unplugged otherwise aborts the
+    # script under set -e – even inside if [[ ]] (tested).
+    vid=$(cat "$d/idVendor" 2>/dev/null) || continue
+    pid=$(cat "$d/idProduct" 2>/dev/null) || continue
+    if [[ $vid:$pid == "$usb_id" ]]; then found+=("$d"); fi
+  done
+  (( ${#found[@]} > 0 )) \
+    || abort "✗ ABORT: --usb: no device $usb_id connected" \
+               "Is it plugged in and in bootloader/DFU mode? Check with: lsusb | grep -i $usb_id" \
+               "(when switching to DFU mode it often re-enumerates: dmesg -w)"
+  (( ${#found[@]} == 1 )) \
+    || abort "✗ ABORT: --usb: ${#found[@]} devices with $usb_id connected – ambiguous" \
+               "plug in only one"
+  d=${found[0]}
+  dev_class=$(cat "$d/bDeviceClass" 2>/dev/null) \
+    || abort "✗ ABORT: --usb: $usb_id just disappeared (unplugged or re-enumerated?) – start again"
+  [[ $dev_class != 09 ]] \
+    || abort "✗ ABORT: --usb: $usb_id is a USB hub – hubs are never passed through"
+  # Device name directly from the kernel (uevent), strictly checked
+  name=$(sed -n 's/^DEVNAME=//p' "$d/uevent" 2>/dev/null) \
+    || abort "✗ ABORT: --usb: $usb_id just disappeared (unplugged or re-enumerated?) – start again"
+  [[ $name =~ ^bus/usb/[0-9]{3}/[0-9]{3}$ ]] \
+    || abort "✗ ABORT: --usb: unexpected device name '$name' for $usb_id ($d)"
+  usb_node=/dev/$name
+  [[ -c $usb_node && ! -L $usb_node ]] \
+    || abort "✗ ABORT: --usb: $usb_node is not a device node"
+  # The udev rule (setup 6b) must have given the node to "$U" – otherwise libusb in the
+  # container only fails later with an unclear "Permission denied".
+  [[ $(stat -c %u "$usb_node") == "$(id -u "$U")" ]] && as_claude test -r "$usb_node" -a -w "$usb_node" \
+    || abort "✗ ABORT: --usb: $usb_node is not owned by '$U' ($(stat -c '%U %a' "$usb_node"))" \
+               "udev rule missing or not applied: sudo claude-box-setup, then re-plug the device"
+}
+# Runtime directory for ALL locks of this script (USB lock right below, project and
+# proxy locks in step 7). Comes before --usb so that the USB lock can be taken before the first
+# device search; it only checks and changes nothing.
+# The session locks must be in a directory owned only by you. /tmp would be
+# writable by all users (symlink attack, foreign lock files) and would falsify the
+# count of concurrent sessions – when in doubt, better abort clearly.
+lockdir=${XDG_RUNTIME_DIR:-}
+[[ -z $lockdir && -d /run/user/$(id -u) ]] && lockdir=/run/user/$(id -u)
+[[ -n $lockdir && -d $lockdir ]] \
+  || abort "✗ ABORT: no user-owned runtime directory (XDG_RUNTIME_DIR) for the session locks" \
+             "start in a normal login session (not via su/cron without its own session)"
+
+usb_dev=()       # stays empty without --usb – then the call below is exactly as before
+if (( usb )); then
+  root_policy f "$CONF/usb-dfu" \
+    || setup_missing "--usb: $CONF/usb-dfu is missing or not writable by root only – enable with: sudo claude-box-setup --usb-dfu VID:PID"
+  usb_id=$(entries "$CONF/usb-dfu" | tr -d '[:space:]')
+  [[ $usb_id =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]] \
+    || abort "✗ ABORT: --usb: $CONF/usb-dfu does not contain exactly one VID:PID: '$usb_id'"
+  # ONLY ONE --usb session at a time – also across different projects. The
+  # project lock (fd 7) only protects the same project folder; two --usb sessions on
+  # different projects would otherwise access THE SAME device, and a second access
+  # during a DFU flash can destroy the firmware. A fixed, global,
+  # exclusive, non-blocking lock (fd 6), held until the container below ends.
+  # Global is enough: only one host user starts sessions (sudoers rule), there is only one
+  # enabled VID:PID. Taken BEFORE the first device search so that both searches run under it.
+  exec 6>>"$lockdir/claude-box.usb.lock"
+  flock -xn 6 \
+    || abort "✗ ABORT: --usb: another --usb session is already using the device" \
+               "Only ONE session with --usb may run at a time (even for different projects) –" \
+               "a second access during flashing can brick the device." \
+               "End the running --usb session, then start again."
+  find_usb
+  echo "USB: $usb_id found as $usb_node"
+fi
+
+# DNS server of the proxy: fixed IP from $CONF/dns or "auto" = determine now
+# (first IPv4 server from resolv.conf, with systemd-resolved its upstream; otherwise gateway)
+dns=$(entries "$CONF/dns" | head -1 | tr -d '[:space:]')
+if [[ $dns == auto ]]; then
+  dns=$(awk '$1=="nameserver" && $2 ~ /^[0-9.]+$/ && $2 !~ /^127\./ {print $2; exit}' \
+          /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null || true)
+  [[ -n $dns ]] || dns=$(ip -4 route get 1.1.1.1 2>/dev/null \
+                           | awk '{for (i=1; i<NF; i++) if ($i=="via") {print $(i+1); exit}}' || true)
+fi
+[[ $dns =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || $dns =~ ^[0-9a-fA-F]*:[0-9a-fA-F:]*$ ]] \
+  || abort "✗ ABORT: no valid DNS server ('$dns')" \
+             "enter 'auto' or an IP in $CONF/dns (sudoedit $CONF/dns)"
+
+# Check forwards – socat would otherwise silently swallow errors
+while read -r port target rest; do
+  [[ $port =~ ^[1-9][0-9]{3,4}$ ]] && (( port >= 1024 && port <= 65535 && port != 8888 )) \
+    && [[ $target =~ ^[A-Za-z0-9.-]+:[0-9]{1,5}$ && -z $rest ]] \
+    || abort "✗ ABORT: invalid line in $CONF/forwards: '$port $target $rest'" \
+               "Format: PORT TARGET:PORT – PORT 1024–65535, not 8888"
+done < <(entries "$CONF/forwards")
+
+# STEP 7 – start the proxy (network filter, see setup step 6)
+# The proxy is attached to two networks: "claude-intern" (where Claude reaches it at
+# the fixed IP $PROXY_IP) and "podman" (default network with a route outside). It only lets
+# hostnames from $CONF/allowed-domains through and forwards the ports from $CONF/forwards.
+# If it is already running (another session), it is shared.
+#   --init   small init process reaps finished socat processes
+#   -d       in the background
+#   --dns    the proxy's only DNS server
+#
+# Several sessions are coordinated by two locks (flock):
+#   fd 8 "start"   – exclusive, short: checking/starting or stopping the proxy always one after another
+#   fd 9 "sitzung" – shared, as long as a session is running
+#   End: whoever (under "start") gets "sitzung" exclusively is the last session
+#   and stops the proxy. That way no session takes the network away from another.
+# The session locks are in the user-owned $lockdir (checked above, before --usb).
+
+# ONLY ONE session per project at a time. With a project name, all sessions share
+# the same working tree $WORK_ROOT/<project> and the same git repo in it. Two concurrent
+# sessions on the same project would be "two developers, one checkout": fights over index.lock,
+# races on refs (up to repo corruption) and mutually overwritten file
+# changes. Hence one exclusive, non-blocking lock (fd 7) per project, held for the
+# whole session (until the Claude container below ends). The project name
+# has been strictly checked above (no '/', no '..'), so it works unchanged as a file name.
+# Different projects and the ephemeral /work (without project name) are unaffected
+# and keep running in parallel. The lock is in the same user-owned $lockdir as the
+# proxy locks (not in /tmp – symlink attack/foreign files, see below).
+if [[ -n $project ]]; then
+  exec 7>>"$lockdir/claude-box.projekt.$project.lock"
+  flock -xn 7 \
+    || abort "✗ ABORT: a sandbox session is already running for project '$project'" \
+               "Only ONE session per project is allowed at a time – shared working tree" \
+               "$WORK_ROOT/$project and the same git repo; two at once corrupt it." \
+               "End the running session, or start a different project."
+fi
+
+exec 8>>"$lockdir/claude-box.start.lock" 9>>"$lockdir/claude-box.sitzung.lock"
+flock -x 8
+# First session of this batch? Under the start lock (i.e. without competition), check whether
+# the shared lock can currently be taken exclusively – then no other session is running.
+# Only the first one cleans the home (box-entry via BOX_WIPE); --recover suppresses that.
+if flock -xn 9; then first=1; else first=0; fi
+flock -s 9
+if (( first && ! recover )); then box_wipe=1; else box_wipe=0; fi
+cleanup() {
+  flock -x 8
+  if flock -xn 9; then as_claude podman stop -t 2 "$PROXY" >/dev/null 2>&1 || true; fi
+}
+trap cleanup EXIT
+
+proxy_running() { [[ $(as_claude podman inspect -f '{{.State.Running}}' "$PROXY" 2>/dev/null) == true ]]; }
+if ! proxy_running; then
+  # Remove leftovers of an aborted session (e.g. after crash/reboot)
+  as_claude podman rm -f "$PROXY" >/dev/null 2>&1 || true
+  error=$(as_claude podman run -d --rm --init --pull=never --name "$PROXY" \
+             --network podman --network "$NET:ip=$PROXY_IP" --dns "$dns" \
+             -e PROXY_IP="$PROXY_IP" \
+             --cap-drop=ALL \
+             --security-opt=no-new-privileges \
+             --read-only \
+             --memory=256m --pids-limit=128 \
+             -v "$CONF/allowed-domains:/etc/tinyproxy/filter:ro" \
+             -v "$CONF/forwards:/forwards:ro" \
+             "$PROXY_IMAGE" 2>&1 >/dev/null) \
+    || abort "✗ ABORT: proxy could not be started:" "$error"
+else
+  # Already running: notice if settings, DNS or image no longer match
+  created=$(as_claude podman inspect -f '{{.Created.Unix}}' "$PROXY")
+  if (( $(stat -c %Y "$CONF/allowed-domains" "$CONF/forwards" "$CONF/dns" | sort -n | tail -1) > created )) \
+     || [[ $(as_claude podman inspect -f '{{range .HostConfig.Dns}}{{.}}{{end}}' "$PROXY") != "$dns" ]] \
+     || [[ $(as_claude podman inspect -f '{{.Image}}' "$PROXY") != \
+           "$(as_claude podman image inspect -f '{{.Id}}' "$PROXY_IMAGE")" ]]; then
+    echo "! Note: the running proxy no longer matches $CONF/, the DNS server ($dns) or the proxy image."
+    echo "  Changes only take effect once all Claude sessions have ended and it is started again."
+  fi
+fi
+# Proxy is running – other sessions may start now (our shared lock keeps it alive)
+flock -u 8
+echo "Network: proxy only, allowed: $(entries "$CONF/allowed-domains" | tr '\n' ' ')"
+
+# Self-test in the internal network (runs in the Claude image, which ships curl, bash and getent).
+# Each check has its own result so that a broken test does not count as
+# "passed":
+#   9. the required programs are present (otherwise "connection fails" would count as passed)
+#  10. cross-check: the proxy MUST answer – with retries, because tinyproxy needs a moment after
+#      starting (otherwise the rest tests nothing)
+#  16. positive control: the raw TCP probe reaches the proxy – otherwise the negative probes
+#      12/15 would only "pass" because /dev/tcp does not work in the container at all
+#  11. foreign names must NOT be resolvable – otherwise Claude could pack data into
+#      DNS queries, bypassing any proxy
+#  12. a direct connection to the internet bypassing the proxy MUST fail
+#  15. likewise to the gateway of the internal network and to the DNS server (usually in the LAN)
+#  14. a domain that is not on the list MUST be actively blocked by the proxy with 403 –
+#      the status is checked, not merely "some error"; tinyproxy filters BEFORE
+#      resolving, so this also holds offline. (The old check "connection fails"
+#      would have let an open filter pass when the target was unreachable.)
+#  13. the API MUST be reachable via the proxy (also checks the proxy's DNS) –
+#      with a short retry against a one-off glitch
+# shellcheck disable=SC2016  # the $ variables are only set by the shell in the container (-e …)
+test_script='
+for c in curl getent bash timeout seq; do command -v "$c" >/dev/null || exit 9; done
+connects() { timeout 3 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+# true if the proxy actively rejects the URL with 403. $2 = curl status field:
+# http_connect for HTTPS (CONNECT response), http_code for unencrypted HTTP.
+blocked() { [ "$(curl -x "$P" -s -o /dev/null -m 10 -w "%{$2}" "$1" 2>/dev/null)" = 403 ]; }
+P="http://$PROXY_IP:8888"
+ready=0
+for i in $(seq 1 20); do
+  curl -s -o /dev/null -m 2 "$P" && { ready=1; break; }
+  sleep 0.5
+done
+[ "$ready" = 1 ] || exit 10
+connects "$PROXY_IP" 8888 || exit 16
+getent hosts example.com >/dev/null && exit 11
+connects 1.1.1.1 443 && exit 12
+connects "$GW" 53 && exit 15
+connects "$DNS" 53 && exit 15
+blocked https://example.com http_connect || exit 14
+blocked http://example.com/ http_code || exit 14
+ok=0
+for i in $(seq 1 3); do
+  curl -x "$P" -s -o /dev/null -m 10 https://api.anthropic.com && { ok=1; break; }
+  sleep 1
+done
+[ "$ok" = 1 ] || exit 13
+exit 0'
+# On failure, print the proxy log right away: on abort, cleanup stops
+# the proxy (if this is the only session), and --rm deletes it along with its log.
+proxy_log="sudo -u $U -H env XDG_RUNTIME_DIR=/run/user/$(id -u "$U") DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u "$U")/bus podman logs $PROXY"
+with_log() {
+  local log
+  log=$(as_claude podman logs --tail 20 "$PROXY" 2>&1 || true)
+  abort "$@" "Proxy log (last lines):" "${log:-(empty)}" \
+          "view later (only while the proxy is running): $proxy_log"
+}
+result=0
+as_claude podman run --rm --pull=never --network "$NET" \
+  --cap-drop=ALL --security-opt=no-new-privileges --read-only \
+  -e PROXY_IP="$PROXY_IP" -e GW="${PROXY_IP%.*}.1" -e DNS="$dns" \
+  --entrypoint /bin/sh "$IMAGE" -c "$test_script" >/dev/null 2>&1 || result=$?
+case $result in
+  0)  echo "Self-test ✓ (no DNS in the container, no way around the proxy, foreign domains blocked with 403, API reachable)" ;;
+  9)  abort "✗ ABORT: the Claude image lacks programs for the self-test" "Rebuild the image: sudo claude-box-setup --update" ;;
+  10) with_log "✗ ABORT: proxy does not answer at $PROXY_IP:8888" ;;
+  16) abort "✗ ABORT: positive control failed – /dev/tcp does not reach the proxy ($PROXY_IP:8888)" \
+              "without it the negative probes (12/15) mean nothing; check bash in the Claude image, rebuild the image" ;;
+  11) abort "✗ ABORT: external names are resolved in network '$NET' (DNS possible as data exfiltration)" \
+              "update aardvark-dns, then start again" ;;
+  12) abort "✗ ABORT: direct connection to the internet bypassing the proxy is possible – network '$NET' is not internal" \
+              "recreate: delete the network, then sudo claude-box-setup" ;;
+  15) abort "✗ ABORT: gateway ${PROXY_IP%.*}.1 or DNS server $dns directly reachable – bypassing the proxy" \
+              "network '$NET' is not sealed; check Podman version and network" ;;
+  14) with_log "✗ ABORT: the proxy does not block example.com with 403 – the filter is not working" \
+              "is * or example.com in $CONF/allowed-domains? (example.com must stay blocked)" ;;
+  13) with_log "✗ ABORT: API not reachable via the proxy" \
+              "proxy DNS ($dns) reachable? Firewall? (with dns=auto: resolvectl dns)" ;;
+  *)  abort "✗ ABORT: self-test could not be run (exit code $result)" ;;
+esac
+
+# STEP 8 – start the Claude container. Every option is a restriction:
+#
+#   --rm                         delete the container after it exits
+#   --pull=never                 never fetch from the internet, only the local image
+#   --userns=keep-id:uid=1000…   container user "box" (1000) = host user "claude".
+#                                That way box may write to the volume, and an escape
+#                                lands as claude on the host, not as someone else.
+#   --cap-drop=ALL               all capabilities gone (e.g. chown, killing foreign
+#                                processes, raw sockets/ping). As non-root, box has
+#                                none anyway – this is the safety net in case it
+#                                does become root.
+#   --security-opt=no-new-privileges   programs that are started cannot gain additional privileges
+#                                (setuid bits, file capabilities have no effect).
+#                                It does not help against kernel holes.
+#   --read-only                  system in the container is write-protected. Writable
+#                                remain only: /work, /home/box (volume) and /tmp,
+#                                /run, /var/tmp (Podman creates these automatically in RAM)
+#   --memory, --pids-limit       upper limits for RAM and processes (values above)
+#   /work                        working directory, set below depending on the call:
+#                                • without project name: --tmpfs, empty, in RAM, gone
+#                                  on exit, at most $WORK_SIZE, plus noexec
+#                                  (./script.sh does not work, bash script.sh does).
+#                                • with project name: -v $WORK_ROOT/<project> from
+#                                  disk, persists, you and Claude share it
+#                                  (ACL, setup 4b). nosuid,nodev, but WITHOUT noexec –
+#                                  so builds/tests may execute files there.
+#   -v claude-box-home:/home/box only persistent storage: Claude's login (a
+#                                Podman volume, not your home!). Everything else in it
+#                                is cleaned away by the first session of a batch at start
+#                                (box-entry/BOX_WIPE, see setup); --recover leaves it in place.
+#                                Lives under /home/claude/.local/share/containers/.
+#   --network claude-intern      only the internal network: the only way out is the proxy
+#   -e HTTPS_PROXY=…             tells Claude Code (and curl, pip, …) to use the proxy
+#                                – upper and lower case, some tools read only one of them.
+#                                NO_PROXY: localhost stays local.
+#   --device (only with --usb)   exactly ONE node /dev/bus/usb/BBB/DDD (determined above from sysfs),
+#                                rw, without mknod. libusb only needs read/
+#                                write permission and usbfs ioctls, no capabilities –
+#                                --cap-drop=ALL, --read-only etc. remain unchanged.
+#                                Claude can use it to flash firmware onto this device.
+#
+# Deliberately NOT included: arbitrary -v for your folders, your home, any --device other than the
+# one USB node with --usb (never all of /dev/bus/usb), credentials, --privileged. Your
+# files only get in via two deliberate -v: the shared project folder under
+# $WORK_ROOT (rw, below) and – if created – $INBOX_ROOT as /inbox (READ-ONLY).
+#
+# Determine /work: with a project name mount the shared folder, otherwise an empty tmpfs.
+if [[ -n $project ]]; then
+  # $WORK_ROOT must exist (setup 4b) and be writable for claude – otherwise
+  # 'claude' could neither create the project folder nor write into it.
+  if ! { as_claude test -d "$WORK_ROOT" && as_claude test -w "$WORK_ROOT"; }; then
+    setup_missing "$WORK_ROOT is missing or not writable for '$U'"
+  fi
+  path=$WORK_ROOT/$project
+  # If the project folder is missing, create it as "claude" – then the owner (box in the
+  # container via keep-id) and the default ACL inherited from the parent folder (you + claude)
+  # are right from the start. (If YOU create it, it inherits the same ACL and works just as well.)
+  if ! as_claude test -d "$path"; then
+    as_claude mkdir "$path" || abort "✗ ABORT: $path could not be created"
+    echo "+ New project created: $path"
+    echo "  Put files there (you have write access), then Claude sees them under /work."
+  fi
+  # Protection against redirection: the sandbox may create/replace entries in $WORK_ROOT (setup 4b).
+  # $path therefore must not be a symlink and must be directly under $WORK_ROOT – otherwise
+  # podman would mount an entirely different host folder as /work (symlink/path swap, TOCTOU).
+  real=$(realpath -e -- "$path" 2>/dev/null) \
+    || abort "✗ ABORT: $path could not be resolved – nothing mounted"
+  [[ ! -L $path && $real == "$WORK_ROOT/$project" ]] \
+    || abort "✗ ABORT: $path is redirected (symlink or different path) – nothing mounted"
+  # nosuid,nodev stay; noexec deliberately NOT (builds/tests may execute there).
+  work_mount=(-v "$path:/work:rw,nosuid,nodev")
+  echo "Working directory: $path (host) → /work (container), persists"
+else
+  work_mount=(--tmpfs "/work:rw,noexec,nosuid,nodev,size=$WORK_SIZE")
+  echo "Working directory: empty, ephemeral /work (no project name) – size up to $WORK_SIZE"
+fi
+
+# Shared, READ-ONLY inbox folder (setup 4c), if present: every session sees
+# it under /inbox. You put images, files and bundles for the box on the host in
+# $INBOX_ROOT (clipboard paste does not work in the container) and clean them up there – the
+# container can only read (ro,noexec,nosuid,nodev), write nothing into it (so also
+# no symlink), execute nothing. Without the folder everything stays as before.
+inbox_mount=()
+if as_claude test -d "$INBOX_ROOT"; then
+  if as_claude test -r "$INBOX_ROOT"; then
+    inbox_mount=(-v "$INBOX_ROOT:/inbox:ro,nosuid,nodev,noexec")
+    echo "Inbox: $INBOX_ROOT (host) → /inbox (container, read-only)"
+  else
+    echo "! Note: $INBOX_ROOT is not readable for '$U' – /inbox will not be mounted (sudo claude-box-setup)."
+  fi
+elif [[ -d $OLD_INBOX_ROOT ]]; then
+  echo "! Note: $OLD_INBOX_ROOT is now called $INBOX_ROOT (/inbox instead of /images) – rename with: sudo claude-box-setup"
+fi
+if (( recover )); then
+  echo "! --recover: the home volume is NOT cleaned. Leftovers of an earlier (possibly"
+  echo "  hijacked) session remain in effect – e.g. CLAUDE.md, .bashrc, skills/,"
+  echo "  commands/, agents/. Hooks, MCP servers and permissions are still locked by managed-settings."
+fi
+if (( usb )); then
+  # Check again: if the device has re-enumerated since above, it would have a different
+  # node – better abort than pass through a stale (or foreign) node.
+  usb_prev=$usb_node
+  find_usb
+  [[ $usb_node == "$usb_prev" ]] \
+    || abort "✗ ABORT: --usb: $usb_id has re-enumerated ($usb_prev → $usb_node) – please start again"
+  usb_dev=(--device "$usb_node:$usb_node:rw")
+  echo "! --usb: $usb_id ($usb_node) is in the container – Claude can flash firmware onto it."
+  echo "  If the device re-enumerates (reset, app ↔ DFU), it is gone: restart the session."
+fi
+as_claude podman run --rm -it --pull=never \
+  --network "$NET" \
+  -e HTTPS_PROXY="http://$PROXY_IP:8888" -e HTTP_PROXY="http://$PROXY_IP:8888" \
+  -e https_proxy="http://$PROXY_IP:8888" -e http_proxy="http://$PROXY_IP:8888" \
+  -e NO_PROXY=localhost,127.0.0.1 -e no_proxy=localhost,127.0.0.1 \
+  -e BOX_WIPE="$box_wipe" \
+  --userns=keep-id:uid=1000,gid=1000 \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  --read-only \
+  --memory="$MEMORY" --pids-limit="$PIDS" \
+  "${work_mount[@]}" \
+  "${inbox_mount[@]}" \
+  "${usb_dev[@]}" \
+  -w /work \
+  -v claude-box-home:/home/box \
+  "$IMAGE" claude

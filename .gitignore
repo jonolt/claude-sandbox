@@ -1,0 +1,80 @@
+# .gitignore — claude-box
+# Curated from the github/gitignore collection (Global/*) plus project-specific
+# entries. Source: https://github.com/github/gitignore
+
+# ===== macOS =====
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+.AppleDB
+.AppleDesktop
+Network Trash Folder
+Temporary Items
+.apdisk
+
+# ===== Linux =====
+*~
+.fuse_hidden*
+.directory
+.Trash-*
+.nfs*
+nohup.out
+
+# ===== Windows =====
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+*.stackdump
+[Dd]esktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# ===== Vim =====
+[._]*.s[a-v][a-z]
+[._]*.sw[a-p]
+[._]s[a-rt-v][a-z]
+[._]ss[a-gi-z]
+Session.vim
+Sessionx.vim
+.netrwhist
+tags
+[._]*.un~
+
+# ===== Editors / IDEs =====
+# Deliberately ignore the WHOLE IDE dir (this repo shares no IDE config),
+# unlike the granular github/gitignore JetBrains/VSCode templates.
+.idea/
+.vscode/
+
+# ===== Backups & temp =====
+*.bak
+*.back
+*.backup
+*.ori
+*.orig
+*.original
+*.tmp
+*.temp
+*.temporary
+
+# ===== Secrets / local env =====
+.env
+.env.*
+*.local
+
+# ===== Project-specific =====
+# local idea store — never published
+claude-box-ideastore.md
+# transient A0 hand-off bundle
+review.bundle
+# setup scratch (e.g. claude-box-setup.dummy)
+*.dummy

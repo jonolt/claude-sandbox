@@ -1,0 +1,314 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  claude-box-review – safely exchange work between the sandbox and your reviewed copy
+#  (runs as YOU on the host, without root)
+#
+#  Why: in the project folder /srv/claude-work/<project> the sandbox can change EVERYTHING – including
+#  .git/config and hooks. Host git there would execute that as YOU. That is why host git only runs
+#  in your reviewed copy /srv/claude-reviewed/<project> (setup step 4d), and commits
+#  travel as a git bundle: a pure data file with no configuration, no hooks.
+#
+#  Usage (BASIS = master, otherwise main; override: CLAUDE_BOX_REVIEW_BASIS=<branch>):
+#    In the sandbox:  git bundle create /work/review.bundle BASIS..<branch>
+#                     (once: echo review.bundle >> /work/.git/info/exclude – otherwise
+#                     the bundle itself ends up in the next commit via 'git add .')
+#    On the host:
+#      claude-box-review fetch PROJECT BRANCH        safely fetch the bundle → box/BRANCH
+#      claude-box-review log   PROJECT BRANCH        show the overall change + all commits,
+#                                                    ends with the commit hash for merge
+#      claude-box-review merge PROJECT BRANCH HASH   merge exactly this state into BASIS (only
+#                                                    on BASIS, clean state) – stops on
+#                                                    files that take effect on the host by themselves
+#      claude-box-review send  PROJECT [BRANCH]      put your own state (default: BASIS) as a bundle
+#                                                    into the inbox folder /inbox
+#    Back in the sandbox (after send):
+#      git fetch /inbox/bundles/PROJECT/BRANCH.bundle BRANCH:refs/remotes/host/BRANCH
+#      git merge --ff-only host/BRANCH
+#
+#  What the script does NOT do: it does not replace your review. Always review the ENTIRE range
+#  (log), all authors – the sandbox can freely forge the author field. A bundle below
+#  the size limit can still become very large when unpacked (disk space, time).
+# =============================================================================
+set -euo pipefail
+
+WORK_ROOT=/srv/claude-work              # project folders (the sandbox can change everything there)
+REVIEWED_ROOT=/srv/claude-reviewed      # your reviewed repos (setup step 4d)
+INBOX_ROOT=/srv/claude-work-inbox       # the sandbox's inbox, read-only there (setup 4c)
+MAX_BYTES=$((512 * 1024 * 1024))        # a bundle from the sandbox must not be larger than this
+
+abort() { echo "$1" >&2; shift; for z in "$@"; do echo "    $z" >&2; done; exit 1; }
+
+# Never work in the calling directory: a git command there (e.g. invoked from inside
+# /srv/claude-work/<project>) would read its .git/config. All paths below are absolute.
+cd /
+
+# git for everything that CHECKS or SHOWS sandbox data: without your global and system
+# configuration (it could disable checks, e.g. fetch.fsckObjects=false,
+# diff.ignoreSubmodules=all, color.ui=always), without hooks, without pager.
+# Only 'merge' runs with your configuration (name, signature) – but also without hooks.
+gitn() {
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    git --no-pager -c core.hooksPath=/dev/null -c color.ui=never "$@"
+}
+
+# Files that on the host execute something by themselves, redirect something, or get loaded into a host session
+# as soon as they are in your copy or you start a common tool
+# there: git attributes (filter/diff/merge drivers from YOUR configuration, e.g. git-lfs),
+# submodules, LFS target URL, direnv/dotenv/mise/asdf/rustup, package manager configuration
+# (npm/yarn/pnpm/cargo), git hook runners (husky, lefthook, overcommit, pre-commit,
+# .githooks), IDE run configs/tasks/devcontainer, CMake (CLion/VS Code run it on open;
+# rust-analyzer runs build.rs and proc macros on open already, zls build.zig,
+# test discovery loads conftest.py), Python/Rust build configuration, editor project files
+# (exrc, .nvim.lua, .dir-locals.el), Claude Code project settings (hooks!), MCP servers
+# and CLAUDE.md (gets loaded into your host session), Makefiles/justfiles.
+# (Not included: .bashrc/.profile/.gitconfig and *.pth – those only take effect in $HOME or in
+# site-packages, not in a project folder.)
+# Added to this: committed symlinks (mode 120000, can point out of your copy),
+# submodule entries (160000) and BINARY FILES (git does not show their content – even a
+# single NUL byte makes a runnable script "binary" to git).
+# The list can NEVER be complete – it catches the known cases, your review the rest.
+sensitive='(^|/)\.(gitattributes|gitmodules|lfsconfig|envrc|env|tool-versions|npmrc|yarnrc|yarnrc\.yml|pnpmfile\.cjs|mise\.toml|mise\.local\.toml|mcp\.json|pre-commit-config\.ya?ml|lefthook\.ya?ml|lefthook-local\.ya?ml|overcommit\.yml|justfile)$'
+sensitive+='|(^|/)\.env\.[^/]*$'
+sensitive+='|(^|/)(mise\.toml|mise\.local\.toml|lefthook\.ya?ml|lefthook-local\.ya?ml|rust-toolchain|rust-toolchain\.toml|Makefile|makefile|GNUmakefile|justfile|Justfile|CMakeLists\.txt|CMakePresets\.json|CMakeUserPresets\.json|CLAUDE\.md|CLAUDE\.local\.md)$'
+sensitive+='|(^|/)(Cargo\.toml|build\.rs|build\.zig|build\.zig\.zon|pyproject\.toml|setup\.py|setup\.cfg|tox\.ini|noxfile\.py|conftest\.py)$'
+sensitive+='|(^|/)\.(exrc|nvimrc|nvim\.lua|dir-locals\.el|dir-locals-2\.el)$'
+sensitive+='|\.cmake$'
+sensitive+='|(^|/)\.(idea|vscode|devcontainer|husky|githooks|claude|mise|cargo|config)/|(^|/)mise/'
+
+[[ $EUID -ne 0 ]] || abort "Please run without sudo – the script runs as you."
+for c in git dd sed tr stat find; do
+  command -v "$c" >/dev/null || abort "✗ ABORT: '$c' is missing"
+done
+
+usage="Usage: $0 fetch|log PROJECT BRANCH  |  $0 merge PROJECT BRANCH HASH  |  $0 send PROJECT [BRANCH]"
+(( $# >= 2 )) || abort "$usage"
+cmd=$1 project=$2 branch=${3:-} hash=${4:-}
+
+# Project name as in claude-box-start: no '/', no '..', must not start with '.' or '-'
+[[ $project =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ && $project != *..* ]] && (( ${#project} <= 64 )) \
+  || abort "✗ ABORT: invalid project name '$project'"
+
+repo=$REVIEWED_ROOT/$project
+[[ -d $repo/.git && ! -L $repo && ! -L $repo/.git && $(stat -c %U "$repo/.git") == "$(id -un)" ]] \
+  || abort "✗ ABORT: $repo is not a git repo owned by you" \
+             "create it once – from YOUR own copy, not from $WORK_ROOT:" \
+             "  git clone <your-copy> $repo"
+# From here on git runs exclusively in your copy (never with cwd in the project folder)
+cd "$repo"
+
+# Base branch: explicitly set, otherwise master, otherwise main
+if [[ -n ${CLAUDE_BOX_REVIEW_BASIS:-} ]]; then
+  BASIS=$CLAUDE_BOX_REVIEW_BASIS
+elif gitn rev-parse --verify --quiet refs/heads/master >/dev/null; then
+  BASIS=master
+else
+  BASIS=main
+fi
+gitn check-ref-format "refs/heads/$BASIS" && gitn rev-parse --verify --quiet "refs/heads/$BASIS" >/dev/null \
+  || abort "✗ ABORT: base branch '$BASIS' is missing in $repo" \
+             "different name? CLAUDE_BOX_REVIEW_BASIS=<branch> $0 ..."
+
+if [[ $cmd == send ]]; then branch=${branch:-$BASIS}; fi
+[[ -n $branch ]] || abort "$usage"
+# Without --branch: no resolution of @{-1} or similar, no repo needed. HEAD passes the form
+# refs/heads/<x>, but is not a branch name.
+gitn check-ref-format "refs/heads/$branch" && [[ $branch != -* && $branch != HEAD ]] \
+  || abort "✗ ABORT: invalid branch name '$branch'"
+
+# Always fetch into the box/ namespace – nobody ever checks it out, and '+' allows the
+# sandbox to rewrite the branch after your feedback (amend/rebase) without fetch failing
+target=refs/remotes/box/$branch
+
+# All temp files of a run in ONE folder – cleaned up on abort too. Leftovers from
+# hard-killed runs (kill -9, power failure) older than one day are removed first.
+find "$HOME" -maxdepth 1 -name '.claude-box-review.*' -user "$(id -un)" -mmin +1440 \
+  -exec rm -rf -- {} + 2>/dev/null || true
+workdir="" tmp=""
+trap 'rm -f -- "$tmp"; if [[ -n $workdir ]]; then rm -rf -- "$workdir"; fi' EXIT
+workdir=$(mktemp -d "$HOME/.claude-box-review.XXXXXX")
+
+# Make control characters from sandbox data (terminal escapes: title, clipboard, hidden
+# text coloring) visible before any of it reaches the terminal: NUL, C0 except
+# tab/line end, DEL and C1 (in UTF-8 as C2 80..9F) become '?'. Umlauts stay.
+sanitize() { tr '\000' '?' | LC_ALL=C sed 's/[\x01-\x08\x0b-\x1f\x7f]/?/g; s/\xc2[\x80-\x9f]/?/g'; }
+
+# Prints the sensitive files of the change BASIS...<commit>; returns 1 if there are any
+check_sensitive() {
+  local commit=$1 meta path filemode record found=0
+  # NUL-separated (-z): paths come raw, not in quotes with \-escapes – otherwise
+  # e.g. "ü/.envrc" would slip past the pattern as "\303\274/.envrc".
+  # Into files instead of process substitution: do NOT swallow git errors (otherwise
+  # "nothing found" would count as passed). This function runs in an if/|| context where 'set -e'
+  # does not apply – hence every step with its own '|| abort'.
+  gitn diff -z --raw --no-renames --ignore-submodules=none "$BASIS...$commit" -- >"$workdir/raw" \
+    || abort "✗ ABORT: cannot read changes of box/$branch relative to $BASIS"
+  gitn diff -z --numstat --no-renames --ignore-submodules=none "$BASIS...$commit" -- >"$workdir/num" \
+    || abort "✗ ABORT: cannot read changes of box/$branch relative to $BASIS"
+  report() {
+    if (( ! found )); then
+      echo "! Warning: $branch touches files that can take effect on the host by themselves:"
+    fi
+    found=1
+    # %q + sanitize: show control characters in the name visibly instead of raw
+    printf '    %q%s\n' "$1" "$2" | sanitize
+  }
+  # --raw -z: ":oldmode newmode oldsha newsha status" NUL "path" NUL
+  while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+    filemode=${meta#:*\ }; filemode=${filemode%%\ *}
+    case $filemode in
+      120000) report "$path" " (symlink)" ;;
+      160000) report "$path" " (submodule)" ;;
+      *)      if [[ $path =~ $sensitive ]]; then report "$path" ""; fi ;;
+    esac
+  done <"$workdir/raw"
+  # --numstat -z: "plus<TAB>minus<TAB>path" NUL; binary files have "-<TAB>-"
+  while IFS= read -r -d '' record; do
+    if [[ $record == $'-\t-\t'* ]]; then report "${record#$'-\t-\t'}" " (binary file – content cannot be reviewed)"; fi
+  done <"$workdir/num"
+  (( ! found ))
+}
+
+case $cmd in
+  fetch)
+    src=$WORK_ROOT/$project/review.bundle
+    # A single open, no "check first, then copy" (the sandbox could swap the file in
+    # between): nofollow = no symlink, nonblock = a FIFO yields 0 bytes instead of
+    # hanging, count_bytes = at most MAX_BYTES (against /dev/zero or huge files).
+    dd if="$src" of="$workdir/in.bundle" iflag=nofollow,nonblock,count_bytes count="$MAX_BYTES" status=none \
+      || abort "✗ ABORT: $src not readable (symlink? missing? disk full?) – nothing fetched" \
+                 "in the sandbox: git bundle create /work/review.bundle $BASIS..$branch"
+    size=$(stat -c %s "$workdir/in.bundle")
+    (( size > 0 && size < MAX_BYTES )) \
+      || abort "✗ ABORT: $src is empty, not a regular file, or too large ($size bytes) – nothing fetched"
+    # Really a bundle? Otherwise git might treat the file differently – a line
+    # "gitdir: <path>", for instance, would make git read directly from the sandbox's repo (upload-pack there).
+    IFS= read -r header <"$workdir/in.bundle" || true
+    [[ $header == '# v2 git bundle' || $header == '# v3 git bundle' ]] \
+      || abort "✗ ABORT: $src is not a git bundle – nothing fetched"
+    # Two steps:
+    # 1) Fetch into a QUARANTINE: a fresh, empty repo (no hooks, without your
+    #    configuration) that only reads your copy's objects (alternates) – that way it finds
+    #    the bundle's base commits but writes nothing into your copy. NO checking
+    #    happens here: git does not check objects from a bundle (tested with 2.39), even with
+    #    fsckObjects.
+    # 2) Fetch from the quarantine into your copy. That is a normal pack transfer, and
+    #    git checks it strictly with fetch.fsckObjects (e.g. '.git' in the tree) – exactly the new
+    #    objects, not your old history. gitn ensures that no global setting
+    #    (fetch.fsckObjects=false, fetch.fsck.<msg>=ignore) disables the check.
+    # fetch doubles as the integrity check ('git bundle verify' also reports truncated
+    # bundles as ok).
+    gitn init -q --bare "$workdir/q"
+    gitn -C "$workdir/q" symbolic-ref HEAD refs/heads/geholt
+    gitn rev-parse --path-format=absolute --git-path objects >"$workdir/q/objects/info/alternates"
+    gitn -C "$workdir/q" fetch -q --no-tags --no-write-fetch-head \
+        "$workdir/in.bundle" "+refs/heads/$branch:refs/heads/geholt" \
+      || abort "✗ ABORT: could not fetch the bundle (broken, wrong branch, or missing base commits)"
+    gitn -c fetch.fsckObjects=true -c transfer.fsckObjects=true fetch -q --no-tags --no-write-fetch-head \
+        "$workdir/q" "+refs/heads/geholt:$target" \
+      || abort "✗ ABORT: the bundle contains faulty or tampered objects (see above) – nothing taken over"
+    echo "✓ fetched: $branch → box/$branch ($(gitn rev-parse --short "$target")) in $repo"
+    check_sensitive "$target" || echo "  (merge will therefore stop until you have reviewed these files)"
+    echo "  next: $0 log $project $branch"
+    ;;
+  log)
+    commit=$(gitn rev-parse --verify --quiet "$target^{commit}") \
+      || abort "✗ ABORT: box/$branch is missing – first: $0 fetch $project $branch"
+    # Without external diff drivers, without textconv, without color, binary files as text (--text):
+    # show only the raw data.
+    # 1) The OVERALL CHANGE a merge into $BASIS would bring – authoritative for the review.
+    #    'git log -p' alone shows NO diff for merge commits by default: a change hidden
+    #    there ("evil merge") would be invisible.
+    # 2) Then the individual commits, merge commits against their first parent.
+    # First entirely into a file (under 'set -e': any git error aborts instead of showing
+    # half a view), then display sanitized.
+    show() {
+      local merges
+      merges=$(gitn rev-list --count --merges "$BASIS..$commit")
+      if ! check_sensitive "$commit"; then echo; fi
+      if (( merges > 0 )); then
+        echo "! Warning: box/$branch contains $merges merge commit(s) – the overall change below is authoritative."
+        echo
+      fi
+      echo "===== OVERALL CHANGE $BASIS...box/$branch ($commit) ====="
+      gitn diff --stat --summary --ignore-submodules=none --no-ext-diff --no-textconv --text "$BASIS...$commit" --
+      gitn diff --ignore-submodules=none --no-ext-diff --no-textconv --text "$BASIS...$commit" --
+      echo
+      echo "===== INDIVIDUAL COMMITS $BASIS..box/$branch ====="
+      gitn log -p --stat --ignore-submodules=none --no-ext-diff --no-textconv --text \
+           --diff-merges=first-parent "$BASIS..$commit"
+      echo
+      echo "===== END – what was reviewed is EXACTLY this state. Merge with: ====="
+      echo "  $0 merge $project $branch $commit"
+    }
+    show >"$workdir/log"
+    # Once sanitized, there is nothing left that a pager (whatever its LESS options) could
+    # output raw
+    if [[ -t 1 ]] && command -v less >/dev/null; then
+      sanitize <"$workdir/log" | less || true   # 'q' in less → SIGPIPE, not an error
+    else
+      sanitize <"$workdir/log"
+    fi
+    ;;
+  merge)
+    [[ $hash =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] \
+      || abort "✗ ABORT: merge needs the full commit hash from the end of: $0 log $project $branch"
+    commit=$(gitn rev-parse --verify --quiet "$target^{commit}") \
+      || abort "✗ ABORT: box/$branch is missing – first: $0 fetch $project $branch"
+    # Approval applies to a state, not a name: box/<branch> must still be EXACTLY the state
+    # you saw in 'log'
+    [[ $commit == "$hash" ]] \
+      || abort "✗ ABORT: box/$branch is now $commit, not $hash – fetched again? Run log first: $0 log $project $branch"
+    # Merge exactly onto $BASIS and cleanly – otherwise the result would differ from what 'log'
+    # showed, and 'git status' would not be empty for installing
+    [[ $(gitn symbolic-ref --short -q HEAD || true) == "$BASIS" ]] \
+      || abort "✗ ABORT: $BASIS is not checked out in $repo – first: git -C $repo switch $BASIS"
+    [[ -z $(gitn status --porcelain --ignore-submodules=none) ]] \
+      || abort "✗ ABORT: $repo has uncommitted changes or untracked files – clean up first (git status)"
+    if ! check_sensitive "$commit"; then
+      [[ ${CLAUDE_BOX_REVIEW_GEPRUEFT:-} == "$commit" ]] \
+        || abort "✗ STOP: first review the files listed above (they are at the very top of: $0 log $project $branch)." \
+                   "If they are fine (applies ONLY to exactly this state):" \
+                   "CLAUDE_BOX_REVIEW_GEPRUEFT=$commit $0 merge $project $branch $commit"
+      echo "  confirmed by you as reviewed for $commit – merge continues"
+    fi
+    # WITHOUT hooks AND without your global/system configuration: otherwise a .gitattributes
+    # from the sandbox could start a filter.<x>.smudge/clean or a merge.<driver>.driver
+    # defined in YOUR config while git writes the files into the working tree during the merge
+    # – that would be code execution as YOU. (Hook runners like lefthook/pre-commit/husky
+    # also read their commands from the sandbox files.) Your identity is read beforehand with
+    # the normal config and passed explicitly, so that the merge commit comes
+    # from you. core.attributesFile=/dev/null additionally ignores your global attributes file.
+    # Note: a globally configured GPG signature deliberately no longer applies here.
+    name=$(git config user.name || true); email=$(git config user.email || true)
+    [[ -n $name && -n $email ]] \
+      || abort "✗ ABORT: git user.name/user.email not set" \
+                 "set with: git config --global user.name '…' && git config --global user.email '…'"
+    gitn -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null \
+         -c user.name="$name" -c user.email="$email" \
+         merge --no-ff --no-edit -m "Merge box/$branch ($commit)" "$commit"
+    echo "✓ merged. Install only from here (git status must be empty) – see claude-box-setup."
+    ;;
+  send)
+    gitn rev-parse --verify --quiet "refs/heads/$branch" >/dev/null || abort "✗ ABORT: branch $branch is missing in $repo"
+    [[ -d $INBOX_ROOT && ! -L $INBOX_ROOT && $(stat -c %U "$INBOX_ROOT") == "$(id -un)" ]] \
+      || abort "✗ ABORT: inbox folder $INBOX_ROOT is missing or not owned by you – sudo claude-box-setup"
+    # Unambiguous location: bundles/<project>/<branch>.bundle ('/' in the branch = subfolder).
+    # A flat name like <project>-<branch> would be ambiguous (a-b + c = a + b-c).
+    # The folders inherit the inbox folder's default ACL (claude read-only, setup 4c).
+    rel=bundles/$project/$branch.bundle
+    dest=$INBOX_ROOT/$rel
+    mkdir -p -- "$(dirname -- "$dest")"
+    # Temp file right next to the target (owned by you, read-only for the sandbox), then
+    # renamed atomically – the sandbox never sees a half file and cannot sneak anything in
+    tmp=$(mktemp "$(dirname -- "$dest")/.$(basename -- "$dest").XXXXXX")
+    gitn bundle create -q "$tmp" "refs/heads/$branch"
+    chmod 0640 "$tmp"     # mktemp creates 0600 – otherwise the ACL mask locks claude out
+    mv -T -- "$tmp" "$dest"
+    tmp=""
+    echo "✓ $dest – in the sandbox:"
+    echo "    git fetch /inbox/$rel $branch:refs/remotes/host/$branch && git merge --ff-only host/$branch"
+    ;;
+  *)
+    abort "Unknown command '$cmd' – allowed: fetch, log, merge, send"
+    ;;
+esac
