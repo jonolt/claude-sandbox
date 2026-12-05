@@ -648,7 +648,7 @@ echo "  ✓ image $PROXY_IMAGE built"
 # Claude image: a Debian with Claude Code, git and dfu-util in it
 ctx=$(mktemp -d); chmod 755 "$ctx"
 cat > "$ctx/Containerfile" <<'EOF'
-FROM docker.io/library/debian:bookworm-slim
+FROM docker.io/library/debian:trixie-slim
 # dfu-util + libusb: for 'claude-box-start --usb' (bootloader in DFU mode). Without --usb
 # there is no device in the container – the programs then have no effect.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git \
@@ -688,8 +688,11 @@ COPY box-entry /usr/local/bin/box-entry
 # The system in the container is read-only – a self-update would fail.
 # Updates only by rebuilding the image.
 # No telemetry/error reports: the proxy blocks these destinations anyway.
+# Deliberately NOT CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1: it also blocks the
+# feature-flag fetch, which disables Remote Control. Claude stays in the box either way.
 ENV DISABLE_AUTOUPDATER=1 \
-    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+    DISABLE_TELEMETRY=1 \
+    DISABLE_ERROR_REPORTING=1
 USER box
 ENTRYPOINT ["/usr/local/bin/box-entry"]
 CMD ["claude"]
