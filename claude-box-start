@@ -520,8 +520,19 @@ if (( usb )); then
   echo "! --usb: $usb_id ($usb_node) is in the container – Claude can flash firmware onto it."
   echo "  If the device re-enumerates (reset, app ↔ DFU), it is gone: restart the session."
 fi
+# Terminal: Podman's -it default is TERM=xterm without COLORTERM – Claude Code then uses a
+# reduced palette (session colour, theme). xterm-256color is always in the image's terminfo; the
+# host's own TERM is not passed (kitty/foot/… have no terminfo in the image). COLORTERM only
+# if the host terminal really announces truecolor – a fixed value, never the raw host string.
+# CLAUDE_CODE_DISABLE_TERMINAL_TITLE: otherwise Claude Code overwrites the '🔒 SANDBOX' title
+# set above with its own.
+term_env=(-e TERM=xterm-256color -e CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1)
+case ${COLORTERM:-} in
+  truecolor|24bit) term_env+=(-e COLORTERM=truecolor) ;;
+esac
 as_claude podman run --rm -it --pull=never \
   --network "$NET" \
+  "${term_env[@]}" \
   -e HTTPS_PROXY="http://$PROXY_IP:8888" -e HTTP_PROXY="http://$PROXY_IP:8888" \
   -e https_proxy="http://$PROXY_IP:8888" -e http_proxy="http://$PROXY_IP:8888" \
   -e NO_PROXY=localhost,127.0.0.1 -e no_proxy=localhost,127.0.0.1 \
