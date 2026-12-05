@@ -791,6 +791,10 @@ RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install.sh \
 # Fixed rules that settings in the home cannot weaken (the system in the
 # container is read-only, Claude cannot change the file)
 COPY managed-settings.json /etc/claude-code/managed-settings.json
+# Empty placeholder for the session file: 'claude-box-start' mounts a per-session CLAUDE.md
+# (managed memory: facts about the session) read-only over it. The mountpoint has to exist in
+# the image because the system is read-only. Without a mount it stays empty and has no effect.
+RUN : > /etc/claude-code/CLAUDE.md && chmod 644 /etc/claude-code/CLAUDE.md
 # Cleans up the home at start, except for the login
 COPY box-entry /usr/local/bin/box-entry
 # The system in the container is read-only – a self-update would fail.
