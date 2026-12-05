@@ -18,6 +18,7 @@ container root, no new privileges, a user namespace mapped to an unprivileged ac
 | `claude-box-setup` | **Root** installer. Creates the work/inbox/reviewed directories with the right ownership and modes, builds the container image, writes the root-owned policy files, and (optionally) installs the USB-DFU udev rule. Run with `sudo`. |
 | `claude-box-start` | **Unprivileged** launcher. Starts the hardened container for one project, brings up the filtering proxy, and enforces the locks. Run as your normal user. |
 | `claude-box-review` | The git **hand-off / review** tool that moves work across the trust boundary (see *Threat model → A0* below) without ever letting the host git trust sandbox-controlled config or hooks. |
+| `TRIED-AND-REMOVED.md` | Approaches that were tested and dropped, and why – check here before trying something again. |
 
 ## Isolation controls
 

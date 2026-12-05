@@ -126,7 +126,59 @@ fi
 # Only after the checks above – the TTY check there also ensures that the output
 # is a terminal (otherwise the escape code would end up in pipes and log files).
 # (The project name has already been strictly checked above.)
-printf '\033]0;🔒 SANDBOX%s\007' "${project:+ – $project}"
+# OSC 30 additionally: Konsole's own tab-title code. Konsole's default tab format '%d : %n'
+# ignores OSC 0 (only '%w' would show it); other terminals ignore OSC 30.
+title="🔒 SANDBOX${project:+ – $project}"
+# CSI 22;0t pushes the current title on the terminal's title stack, CSI 23;0t (at exit) pops it
+# again – xterm, VTE (GNOME Terminal, …), kitty, foot, WezTerm, Alacritty. Konsole has no title
+# stack (it ignores both); its tab title is restored separately below.
+# Konsole only (it exports KONSOLE_VERSION):
+# - Tab title: OSC 30 replaces the tab's title FORMAT ('%d : %n' by default) with our fixed text,
+#   so on exit the old format is sent back via OSC 30 – then Konsole fills it in dynamically
+#   again. The format is read via D-Bus (Session.tabTitleFormat; qdbus6, package qt6-tools – not
+#   restricted by Konsole's "security sensitive DBus API" setting); without it from the profile
+#   file (profile name via D-Bus Session.profile), else Konsole's default '%d : %n'.
+# - No colours: every way to recolour the tab without Konsole's "security sensitive DBus API"
+#   failed or could not be undone – see TRIED-AND-REMOVED.md.
+konsole_title=
+konsole_key() {  # konsole_key PROFILE_NAME KEY – a key's value from that profile's .profile file
+  local f d n dirs
+  IFS=: read -ra dirs <<<"${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+  for d in "${dirs[@]}"; do
+    for f in "$d"/konsole/*.profile; do
+      [[ -f $f && ! -L $f ]] || continue
+      n=$(sed -n 's/^Name=//p' "$f" | head -n1)
+      [[ $n == "$1" ]] || continue
+      sed -n "s/^$2=//p" "$f" | head -n1
+      return 0
+    done
+  done
+  return 1
+}
+if [[ -n ${KONSOLE_VERSION:-} ]]; then
+  kq=
+  for c in qdbus6 /usr/lib/qt6/bin/qdbus qdbus; do
+    command -v "$c" >/dev/null && { kq=$c; break; }
+  done
+  konsole_dbus() {  # konsole_dbus METHOD [ARG] – read a property of this tab's Konsole session
+    [[ -n $kq && -n ${KONSOLE_DBUS_SERVICE:-} && -n ${KONSOLE_DBUS_SESSION:-} ]] || return 1
+    "$kq" "$KONSOLE_DBUS_SERVICE" "$KONSOLE_DBUS_SESSION" "org.kde.konsole.Session.$1" "${@:2}" 2>/dev/null
+  }
+  kprof=$(konsole_dbus profile) || kprof=
+  [[ $kprof != Built-in ]] || kprof=
+  # tab title format (0 = local tab) – read BEFORE our OSC 30 below replaces it
+  konsole_title=$(konsole_dbus tabTitleFormat 0) || konsole_title=
+  [[ -n $konsole_title || -z $kprof ]] || konsole_title=$(konsole_key "$kprof" LocalTabTitleFormat) || konsole_title=
+  [[ -n $konsole_title && ${#konsole_title} -le 256 && $konsole_title != *[[:cntrl:]]* \
+     && $konsole_title != "$title" ]] || konsole_title='%d : %n'
+fi
+printf '\033[22;0t\033]0;%s\007\033]30;%s\007' "$title" "$title"
+restore_terminal() {
+  [[ -n $konsole_title ]] && printf '\033]30;%s\007' "$konsole_title"
+  printf '\033[23;0t'
+  return 0
+}
+trap restore_terminal EXIT
 for c in flock ip awk stat sed find; do
   command -v "$c" >/dev/null || abort "✗ ABORT: '$c' is missing"
 done
@@ -300,7 +352,7 @@ cleanup() {
   flock -x 8
   if flock -xn 9; then as_claude podman stop -t 2 "$PROXY" >/dev/null 2>&1 || true; fi
 }
-trap cleanup EXIT
+trap 'restore_terminal; cleanup' EXIT
 
 proxy_running() { [[ $(as_claude podman inspect -f '{{.State.Running}}' "$PROXY" 2>/dev/null) == true ]]; }
 if ! proxy_running; then
