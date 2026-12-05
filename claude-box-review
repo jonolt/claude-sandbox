@@ -17,6 +17,9 @@
 #      claude-box-review log   PROJECT BRANCH        summary (commits, base check, what to install),
 #                                                    then the overall change + all commits,
 #                                                    ends with the commit hash for merge
+#      claude-box-review log --summary PROJECT BRANCH  only the summary, warnings and the merge
+#                                                    command – read the diff elsewhere (e.g. your
+#                                                    IDE's branch compare in the REVIEWED copy)
 #      claude-box-review merge PROJECT BRANCH HASH   merge exactly this state into BASIS (only
 #                                                    on BASIS, clean state) – stops on
 #                                                    files that take effect on the host by themselves
@@ -81,7 +84,10 @@ for c in git dd sed tr stat find; do
   command -v "$c" >/dev/null || abort "✗ ABORT: '$c' is missing"
 done
 
-usage="Usage: $0 fetch|log PROJECT BRANCH  |  $0 merge PROJECT BRANCH HASH  |  $0 send PROJECT [BRANCH]"
+usage="Usage: $0 fetch|log [--summary] PROJECT BRANCH  |  $0 merge PROJECT BRANCH HASH  |  $0 send PROJECT [BRANCH]"
+# 'log --summary': only the head of the log (see show() below)
+summary=0
+if [[ ${1:-} == log && ${2:-} == --summary ]]; then summary=1; set -- "$1" "${@:3}"; fi
 (( $# >= 2 )) || abort "$usage"
 cmd=$1 project=$2 branch=${3:-} hash=${4:-}
 
@@ -242,10 +248,10 @@ case $cmd in
       echo "Commits ($count), oldest first:"
       gitn log --reverse --no-decorate --date=short --format='  %h %s  [%an, %ad]' "$BASIS..$commit"
       if (( behind == 0 )); then
-        echo "Base: up to date with $BASIS – the merge brings exactly the overall change below."
+        echo "Base: up to date with $BASIS – the merge brings exactly $BASIS...box/$branch."
       else
         echo "! Base: $BASIS has $behind commit(s) that box/$branch does not contain – the merge"
-        echo "  result can differ from the overall change below. Better: $0 send $project, rebase"
+        echo "  result can differ from $BASIS...box/$branch. Better: $0 send $project, rebase"
         echo "  in the sandbox, fetch again."
       fi
       echo "After the merge (from $repo):"
@@ -263,6 +269,12 @@ case $cmd in
       if (( merges > 0 )); then
         echo "! Warning: box/$branch contains $merges merge commit(s) – the overall change below is authoritative."
         echo
+      fi
+      if (( summary )); then
+        echo "===== END (summary only) – the diff is NOT shown here. Review $BASIS...box/$branch"
+        echo "  elsewhere; it must be exactly $commit. Merge with: ====="
+        echo "  $0 merge $project $branch $commit"
+        return
       fi
       echo "===== OVERALL CHANGE $BASIS...box/$branch ($commit) ====="
       gitn diff --stat --summary --ignore-submodules=none --no-ext-diff --no-textconv --text "$BASIS...$commit" --
@@ -285,7 +297,7 @@ case $cmd in
     show >"$workdir/log"
     # Once sanitized, there is nothing left that a pager (whatever its LESS options) could
     # output raw
-    if [[ -t 1 ]] && command -v less >/dev/null; then
+    if [[ -t 1 ]] && (( ! summary )) && command -v less >/dev/null; then
       sanitize <"$workdir/log" | less || true   # 'q' in less → SIGPIPE, not an error
     else
       sanitize <"$workdir/log"
