@@ -14,8 +14,12 @@
 #                     the bundle itself ends up in the next commit via 'git add .')
 #    On the host:
 #      claude-box-review fetch PROJECT BRANCH        safely fetch the bundle → box/BRANCH
-#      claude-box-review log   PROJECT BRANCH        show the overall change + all commits,
+#      claude-box-review log   PROJECT BRANCH        summary (commits, base check, what to install),
+#                                                    then the overall change + all commits,
 #                                                    ends with the commit hash for merge
+#      claude-box-review log --summary PROJECT BRANCH  only the summary, warnings and the merge
+#                                                    command – read the diff elsewhere (e.g. your
+#                                                    IDE's branch compare in the REVIEWED copy)
 #      claude-box-review merge PROJECT BRANCH HASH   merge exactly this state into BASIS (only
 #                                                    on BASIS, clean state) – stops on
 #                                                    files that take effect on the host by themselves
@@ -80,7 +84,10 @@ for c in git dd sed tr stat find; do
   command -v "$c" >/dev/null || abort "✗ ABORT: '$c' is missing"
 done
 
-usage="Usage: $0 fetch|log PROJECT BRANCH  |  $0 merge PROJECT BRANCH HASH  |  $0 send PROJECT [BRANCH]"
+usage="Usage: $0 fetch|log [--summary] PROJECT BRANCH  |  $0 merge PROJECT BRANCH HASH  |  $0 send PROJECT [BRANCH]"
+# 'log --summary': only the head of the log (see show() below)
+summary=0
+if [[ ${1:-} == log && ${2:-} == --summary ]]; then summary=1; set -- "$1" "${@:3}"; fi
 (( $# >= 2 )) || abort "$usage"
 cmd=$1 project=$2 branch=${3:-} hash=${4:-}
 
@@ -222,20 +229,67 @@ case $cmd in
     # First entirely into a file (under 'set -e': any git error aborts instead of showing
     # half a view), then display sanitized.
     show() {
-      local merges
+      local merges count base behind path scripts=() setup=0
       merges=$(gitn rev-list --count --merges "$BASIS..$commit")
+      count=$(gitn rev-list --count "$BASIS..$commit")
+      base=$(gitn merge-base "$BASIS" "$commit")
+      behind=$(gitn rev-list --count "$base..$BASIS")
+      # Which host scripts the change touches – decides what to do after the merge.
+      # Only top-level names count: the copies in /usr/local/bin come from there.
+      while IFS= read -r -d '' path; do
+        case $path in
+          claude-box-setup) scripts+=("$path"); setup=1 ;;
+          claude-box-start|claude-box-review) scripts+=("$path") ;;
+        esac
+      done < <(gitn diff -z --name-only --no-renames --ignore-submodules=none "$BASIS...$commit" --)
+      # 0) SUMMARY: what comes, on which base, what it means for the host. Commit
+      #    subjects/authors are sandbox data – sanitized below like everything else.
+      echo "===== SUMMARY box/$branch ====="
+      echo "Commits ($count), oldest first:"
+      gitn log --reverse --no-decorate --date=short --format='  %h %s  [%an, %ad]' "$BASIS..$commit"
+      if (( behind == 0 )); then
+        echo "Base: up to date with $BASIS – the merge brings exactly $BASIS...box/$branch."
+      else
+        echo "! Base: $BASIS has $behind commit(s) that box/$branch does not contain – the merge"
+        echo "  result can differ from $BASIS...box/$branch. Better: $0 send $project, rebase"
+        echo "  in the sandbox, fetch again."
+      fi
+      echo "After the merge (from $repo):"
+      if (( ${#scripts[@]} == 0 )); then
+        echo "  nothing to install – no host script changed"
+      else
+        echo "  sudo install -m 755 ${scripts[*]} /usr/local/bin/"
+        for path in "${scripts[@]}"; do
+          echo "  cmp <(git show HEAD:$path) /usr/local/bin/$path"
+        done
+        if (( setup )); then echo "  sudo claude-box-setup        # setup changed: rebuilds the image"; fi
+      fi
+      echo
       if ! check_sensitive "$commit"; then echo; fi
       if (( merges > 0 )); then
         echo "! Warning: box/$branch contains $merges merge commit(s) – the overall change below is authoritative."
         echo
+      fi
+      if (( summary )); then
+        echo "===== END (summary only) – the diff is NOT shown here. Review $BASIS...box/$branch"
+        echo "  elsewhere; it must be exactly $commit. Merge with: ====="
+        echo "  $0 merge $project $branch $commit"
+        return
       fi
       echo "===== OVERALL CHANGE $BASIS...box/$branch ($commit) ====="
       gitn diff --stat --summary --ignore-submodules=none --no-ext-diff --no-textconv --text "$BASIS...$commit" --
       gitn diff --ignore-submodules=none --no-ext-diff --no-textconv --text "$BASIS...$commit" --
       echo
       echo "===== INDIVIDUAL COMMITS $BASIS..box/$branch ====="
-      gitn log -p --stat --ignore-submodules=none --no-ext-diff --no-textconv --text \
-           --diff-merges=first-parent "$BASIS..$commit"
+      if (( count == 1 && merges == 0 )); then
+        # One plain commit: its parent is the merge base, so its diff IS the overall change
+        # above – show only the message instead of the same diff a second time.
+        gitn log --stat --ignore-submodules=none --no-ext-diff --no-textconv --text "$BASIS..$commit"
+        echo "  (diff identical to the overall change above)"
+      else
+        gitn log -p --stat --ignore-submodules=none --no-ext-diff --no-textconv --text \
+             --diff-merges=first-parent "$BASIS..$commit"
+      fi
       echo
       echo "===== END – what was reviewed is EXACTLY this state. Merge with: ====="
       echo "  $0 merge $project $branch $commit"
@@ -243,7 +297,7 @@ case $cmd in
     show >"$workdir/log"
     # Once sanitized, there is nothing left that a pager (whatever its LESS options) could
     # output raw
-    if [[ -t 1 ]] && command -v less >/dev/null; then
+    if [[ -t 1 ]] && (( ! summary )) && command -v less >/dev/null; then
       sanitize <"$workdir/log" | less || true   # 'q' in less → SIGPIPE, not an error
     else
       sanitize <"$workdir/log"
