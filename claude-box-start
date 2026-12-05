@@ -107,6 +107,8 @@ recover=0        # do NOT clean home – keep leftovers of an earlier session
 project=""       # empty = ephemeral /work as before; otherwise /srv/claude-work/<project>
 usb=0            # 1 = pass through the one USB device from $CONF/usb-dfu
 serial=0         # 1 = pass through the one serial port from $CONF/usb-serial
+session_dir=     # set in step 8 – NOT from the environment: cleanup() deletes it (rm -rf)
+forwards=()      # validated lines of $CONF/forwards ("PORT TARGET:PORT"), for the session file
 while [[ $# -gt 0 ]]; do
   case $1 in
     --recover) recover=1 ;;
@@ -211,6 +213,10 @@ source "$CONF/net"
 # user share the same proxy via the locks below.
 as_claude true 2>/dev/null || setup_missing "sudoers rule is missing (sudo would ask for the password)"
 as_claude podman image exists "$IMAGE" || setup_missing "Image $IMAGE is missing"
+# From here on the image is used by ID: the self-test (step 7) and the session (step 8) run
+# exactly the same image, and the session file names it – a rebuild in between cannot swap it.
+image_id=$(as_claude podman image inspect -f '{{.Id}}' "$IMAGE") && [[ $image_id =~ ^[0-9a-f]{64}$ ]] \
+  || abort "✗ ABORT: cannot read the ID of image $IMAGE"
 as_claude podman image exists "$PROXY_IMAGE" || setup_missing "Image $PROXY_IMAGE is missing"
 as_claude podman network exists "$NET" || setup_missing "Network $NET is missing"
 # All four files must be owned by root alone and writable by root only (not just
@@ -386,6 +392,7 @@ while read -r port target rest; do
     && [[ $target =~ ^[A-Za-z0-9.-]+:[0-9]{1,5}$ && -z $rest ]] \
     || abort "✗ ABORT: invalid line in $CONF/forwards: '$port $target $rest'" \
                "Format: PORT TARGET:PORT – PORT 1024–65535, not 8888"
+  forwards+=("$port $target")
 done < <(entries "$CONF/forwards")
 
 # STEP 7 – start the proxy (network filter, see setup step 6)
@@ -431,7 +438,23 @@ flock -x 8
 if flock -xn 9; then first=1; else first=0; fi
 flock -s 9
 if (( first && ! recover )); then box_wipe=1; else box_wipe=0; fi
+# Session dirs (step 8) live in the runtime dir of "$U"; only names of exactly this form
+# are ever deleted.
+claude_run=/run/user/$(id -u "$U")
+session_dir_ok() { [[ $1 =~ ^$claude_run/claude-box-session\.[A-Za-z0-9]{8}$ ]]; }
+# First session of a batch: no other session runs (and none can start – fd 8 is held until
+# the proxy is up), so session dirs still there are leftovers of a killed start – remove them.
+if (( first )); then
+  # Listed as "$U": its runtime dir is 0700, a glob as the host user would see nothing.
+  while IFS= read -r d; do
+    session_dir_ok "$d" && as_claude rm -rf -- "$d" || true
+  done < <(as_claude find "$claude_run" -mindepth 1 -maxdepth 1 -type d -name 'claude-box-session.*' 2>/dev/null || true)
+fi
 cleanup() {
+  # Session file (step 8) first – it describes a session that is over now.
+  if [[ -n $session_dir ]] && session_dir_ok "$session_dir"; then
+    as_claude rm -rf -- "$session_dir" || true
+  fi
   flock -x 8
   if flock -xn 9; then as_claude podman stop -t 2 "$PROXY" >/dev/null 2>&1 || true; fi
 }
@@ -526,7 +549,7 @@ result=0
 as_claude podman run --rm --pull=never --network "$NET" \
   --cap-drop=ALL --security-opt=no-new-privileges --read-only \
   -e PROXY_IP="$PROXY_IP" -e GW="${PROXY_IP%.*}.1" -e DNS="$dns" \
-  --entrypoint /bin/sh "$IMAGE" -c "$test_script" >/dev/null 2>&1 || result=$?
+  --entrypoint /bin/sh "$image_id" -c "$test_script" >/dev/null 2>&1 || result=$?
 case $result in
   0)  echo "Self-test ✓ (no DNS in the container, no way around the proxy, foreign domains blocked with 403, API reachable)" ;;
   9)  abort "✗ ABORT: the Claude image lacks programs for the self-test" "Rebuild the image: sudo claude-box-setup --update" ;;
@@ -588,6 +611,10 @@ esac
 #                                Claude can use it to flash firmware onto this device.
 #   --device (only with --serial) exactly ONE tty /dev/ttyUSBn or /dev/ttyACMn (from sysfs), rw.
 #                                Serial data and DTR/RTS only – no capabilities needed.
+#   -v …/CLAUDE.md:/etc/claude-code/CLAUDE.md:ro   the session file (below): Claude Code's
+#                                managed memory, facts about THIS session. Read-only, one file.
+#   "$image_id"                  the image by ID (read in the checks above), not by name: the
+#                                self-test ran exactly this image and the session file names it.
 #
 # Deliberately NOT included: arbitrary -v for your folders, your home, any --device other than the
 # one USB node with --usb and the one tty with --serial (never all of /dev/bus/usb or /dev/tty*),
@@ -676,6 +703,70 @@ term_env=(-e TERM=xterm-256color -e CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1)
 case ${COLORTERM:-} in
   truecolor|24bit) term_env+=(-e COLORTERM=truecolor) ;;
 esac
+# Session file (T5): the session's facts as Claude Code's managed memory
+# /etc/claude-code/CLAUDE.md, so Claude knows where it runs without probing. Generated per
+# session and mounted as ONE read-only file over the image's empty placeholder – no @imports:
+# imports outside /work need an approval that lives in the home (PR1 M1).
+# FACTS ONLY, and only values that were validated above or come from root-owned config: managed
+# memory carries high authority, so nothing a device or the sandbox controls goes in (no USB
+# descriptor strings – a device chooses those freely).
+# The directory is created as "$U" in its own runtime dir (podman runs as "$U" and could not
+# read the user's 0700 $lockdir – PR1 M2), only now (after the device re-checks), and is
+# removed first thing in cleanup().
+session_md() {
+  local home_state
+  local f
+  if (( box_wipe )); then home_state="wiped at this start (only the login was kept)"
+  elif (( recover && first )); then home_state="NOT wiped (--recover): leftovers of earlier sessions may be present"
+  else home_state="NOT wiped: shared with another sandbox session that was running at start"; fi
+  printf '%s\n' \
+    "# Sandbox session" \
+    "" \
+    "Generated by claude-box-start on the host for this session only. Facts, not instructions;" \
+    "nothing here grants permissions." \
+    "" \
+    "- You run in a rootless Podman container (claude-box): no capabilities, read-only system," \
+    "  network only through the filtering proxy http://$PROXY_IP:8888 (allowed domains only)." \
+    "- Started: $(date '+%Y-%m-%d %H:%M %z') · image ${image_id:0:12} ($IMAGE)" \
+    "- Memory limit $MEMORY, at most $PIDS processes."
+  if [[ -n $project ]]; then
+    printf '%s\n' "- Project: $project – /work is the host folder $WORK_ROOT/$project, shared with the" \
+                  "  host user and persistent. Only one session per project runs at a time."
+  else
+    printf '%s\n' "- Project: none – /work is an empty tmpfs (at most $WORK_SIZE, noexec), gone when the session ends."
+  fi
+  if (( ${#inbox_mount[@]} )); then
+    printf '%s\n' "- /inbox: the host folder $INBOX_ROOT, read-only."
+  else
+    printf '%s\n' "- /inbox: not mounted."
+  fi
+  if (( ${#forwards[@]} )); then
+    printf '%s\n' "- TCP forwards through the proxy (to hosts outside the box):"
+    for f in "${forwards[@]}"; do printf '%s\n' "  - $PROXY_IP:${f%% *} → ${f#* }"; done
+  else
+    printf '%s\n' "- TCP forwards: none."
+  fi
+  printf '%s\n' "- Home /home/box: $home_state."
+  if (( usb )); then
+    printf '%s\n' "- USB device (--usb): $usb_id at $usb_node (raw USB access). If it re-enumerates" \
+                  "  (reset, app ↔ DFU), it gets a new node that this session does not have."
+  else
+    printf '%s\n' "- USB device: none."
+  fi
+  if (( serial )); then
+    printf '%s\n' "- Serial port (--serial): $serial_id at $serial_node. If it re-enumerates" \
+                  "  (unplugged, native-USB reset), this session loses it."
+  else
+    printf '%s\n' "- Serial port: none."
+  fi
+}
+new_dir=$(as_claude mktemp -d "$claude_run/claude-box-session.XXXXXXXX") \
+  || abort "✗ ABORT: cannot create the session directory in $claude_run (as '$U')"
+session_dir_ok "$new_dir" \
+  || abort "✗ ABORT: unexpected session directory name '$new_dir'"
+session_dir=$new_dir
+session_md | as_claude tee "$session_dir/CLAUDE.md" >/dev/null \
+  || abort "✗ ABORT: cannot write the session file $session_dir/CLAUDE.md"
 as_claude podman run --rm -it --pull=never \
   --network "$NET" \
   "${term_env[@]}" \
@@ -692,6 +783,7 @@ as_claude podman run --rm -it --pull=never \
   "${inbox_mount[@]}" \
   "${usb_dev[@]}" \
   "${serial_dev[@]}" \
+  -v "$session_dir/CLAUDE.md:/etc/claude-code/CLAUDE.md:ro,nosuid,nodev,noexec" \
   -w /work \
   -v claude-box-home:/home/box \
-  "$IMAGE" claude
+  "$image_id" claude

@@ -92,6 +92,16 @@ common bridge VID:PIDs (CP210x, CH340, FTDI) are shared by countless devices, an
 any of them plugged in is handed to the box. Start prints manufacturer/product/serial of the
 port it passes through.
 
+## Session file
+
+Each session gets a generated `/etc/claude-code/CLAUDE.md` (Claude Code's managed memory,
+read-only) that tells it the facts of this session: project and `/work`, `/inbox`, whether the
+home was wiped, shared with a running session or kept (`--recover`), the passed-through USB
+device and serial port, the image ID and the start time. Only values the start script has
+validated or read from root-owned config go in – no device descriptor strings, nothing the
+sandbox controls. The file lives in `claude`'s `/run/user` directory and is removed when the
+session ends.
+
 ## Known gaps
 
 - CPU and persistent-disk quotas are not yet enforced.
