@@ -62,10 +62,13 @@
 #    sudo claude-box-setup --update    # the same, but build images fresh (new Claude Code)
 #    sudo claude-box-setup --usb-dfu VID:PID   # additionally enable ONE USB device (step 6b)
 #    sudo claude-box-setup --usb-dfu off       # remove the USB enablement again
+#    sudo claude-box-setup --usb-serial VID:PID[:SERIAL]  # enable ONE USB serial port (step 6c)
+#    sudo claude-box-setup --usb-serial off      # remove the serial enablement again
 #    claude-box-start                  # start proxy + Claude: steps 7–8 (without root, without password)
 #
 #  A re-run WITHOUT --update builds from the cache – Claude Code is not updated then.
 #  A re-run WITHOUT --usb-dfu keeps the existing USB enablement (from /etc/claude-box/usb-dfu).
+#  Likewise for --usb-serial (/etc/claude-box/usb-serial).
 #  Options can be combined, e.g.: sudo claude-box-setup --update --usb-dfu 2886:0045
 #
 #  Afterwards you can extend step by step (project folder, device, measuring instrument in the LAN).
@@ -169,16 +172,26 @@ done
 #                       VID:PID in bootloader/DFU mode, as lsusb shows it ("ID xxxx:yyyy")
 #   --usb-dfu off       remove the USB enablement
 #   without --usb-dfu   keep the existing enablement
+#   --usb-serial VID:PID[:SERIAL]  the ONE USB serial port (ttyUSB*/ttyACM*) for
+#                       'claude-box-start --serial' (step 6c) – usually the USB-UART bridge of a dev
+#                       board (lsusb "ID xxxx:yyyy"). SERIAL = the adapter's USB serial number
+#                       (udevadm info /dev/ttyUSB0 | grep ID_SERIAL_SHORT): strongly recommended,
+#                       CP210x/CH340/FTDI VID:PIDs are in countless devices.
+#   --usb-serial off    remove the serial enablement; without the option: keep it
 # Everything is checked here BEFORE setup changes anything.
 build_flags=()
 usb_arg=""       # empty = keep existing enablement; "off" = remove; otherwise VID:PID
-allowed="allowed: [--update] [--usb-dfu VID:PID|off]"
+serial_arg=""    # the same for --usb-serial
+allowed="allowed: [--update] [--usb-dfu VID:PID|off] [--usb-serial VID:PID[:SERIAL]|off]"
 while [[ $# -gt 0 ]]; do
   case $1 in
     --update)    build_flags=(--no-cache --pull=always) ;;
     --usb-dfu)   [[ $# -ge 2 ]] || abort "--usb-dfu needs a value – $allowed"
                  usb_arg=$2; shift; [[ -n $usb_arg ]] || abort "--usb-dfu needs a value – $allowed" ;;
     --usb-dfu=*) usb_arg=${1#--usb-dfu=}; [[ -n $usb_arg ]] || abort "--usb-dfu needs a value – $allowed" ;;
+    --usb-serial)   [[ $# -ge 2 ]] || abort "--usb-serial needs a value – $allowed"
+                    serial_arg=$2; shift; [[ -n $serial_arg ]] || abort "--usb-serial needs a value – $allowed" ;;
+    --usb-serial=*) serial_arg=${1#--usb-serial=}; [[ -n $serial_arg ]] || abort "--usb-serial needs a value – $allowed" ;;
     *)           abort "Unknown option '$1' – $allowed" ;;
   esac
   shift
@@ -199,6 +212,25 @@ if [[ -n $usb_arg && $usb_arg != off ]]; then
       echo "! Warning: $usb_arg is currently connected as a USB HUB ($d) – hubs are never"
       echo "  passed through, the enablement does not apply to it. Correct VID:PID in DFU mode? (lsusb)"
     fi
+  done
+fi
+if [[ -n $serial_arg && $serial_arg != off ]]; then
+  # VID:PID lowercase (lsusb shows it so, udev compares as text); the serial number stays
+  # as it is – it is case-sensitive. Its character set is kept to what udev's usb_id leaves
+  # unchanged in ID_SERIAL_SHORT and what is no udev glob (*?[|), so the rule matches literally.
+  [[ $serial_arg =~ ^([0-9a-fA-F]{4}:[0-9a-fA-F]{4})(:[A-Za-z0-9._-]{1,64})?$ ]] \
+    || abort "✗ ABORT: --usb-serial '$serial_arg' is not VID:PID[:SERIAL] and not 'off'" \
+               "VID:PID = 4 hex digits each (e.g. 10c4:ea60); SERIAL = 1–64 of A-Z a-z 0-9 . _ -"
+  serial_arg=${BASH_REMATCH[1],,}${BASH_REMATCH[2]}
+  # The rule (step 6c) matches the tty's OWN USB device, so a hub cannot match – but a hub
+  # VID:PID is certainly a mistake (the adapter's VID:PID was meant). Refuse it.
+  for d in /sys/bus/usb/devices/*; do
+    vid=$(cat "$d/idVendor" 2>/dev/null) || continue
+    pid=$(cat "$d/idProduct" 2>/dev/null) || continue
+    dev_class=$(cat "$d/bDeviceClass" 2>/dev/null) || continue
+    [[ ! ( $vid:$pid == "${serial_arg:0:9}" && $dev_class == 09 ) ]] \
+      || abort "✗ ABORT: --usb-serial ${serial_arg:0:9} is a USB HUB ($d) – that would enable every serial port behind it" \
+                 "use the VID:PID of the serial adapter itself (lsusb; dmesg shows 'ttyUSB0'/'ttyACM0' on plug-in)"
   done
 fi
 
@@ -598,6 +630,81 @@ else
   echo "6b ✓ USB: no enablement (enable with: sudo claude-box-setup --usb-dfu VID:PID)"
 fi
 
+# STEP 6c – enable ONE USB serial port for 'claude-box-start --serial' (udev rule)
+# Why: firmware debugging needs the board's UART (logs, esptool flash/reset via DTR/RTS).
+# Unlike --usb this passes a TTY (/dev/ttyUSB* or /dev/ttyACM*), not a raw USB node: the
+# container can only send/receive serial data and toggle DTR/RTS – no USB control transfers,
+# so it cannot reprogram the USB-UART bridge itself. It CAN flash the microcontroller behind
+# it (ROM bootloader) – the BadUSB warning in the header applies to that chip if it has its own
+# USB port (e.g. ESP32-S3 native USB): treat it as untrusted while it is plugged into the host.
+# Layout:
+#   - $SERIAL_RULE makes the tty node of this VID:PID[:SERIAL] owned by "$U" (= box in the
+#     container). It matches the tty's OWN USB device via udev's usb_id builtin (ENV{ID_*}) –
+#     not ATTRS{}, which would also match a hub or any other ancestor further up.
+#     Group and mode stay the distribution default (dialout on Debian/Ubuntu, uucp on Arch,
+#     0660): if you are in that group, you keep access on the host, e.g. to flash from there.
+#   - $CONF/usb-serial (root-owned) tells 'start' which VID:PID[:SERIAL] it may pass through;
+#     'start' finds the tty itself in sysfs and only accepts the port whose OWN USB device has it.
+#   Without SERIAL, every adapter with the same VID:PID is enabled (CP210x/CH340/FTDI IDs are
+#   shared by countless devices) – setup warns then.
+SERIAL_RULE=/etc/udev/rules.d/72-claude-box-serial.rules
+old_serial=""
+if [[ -e $CONF/usb-serial ]]; then
+  old_serial=$(entries "$CONF/usb-serial" | head -1 | tr -d '[:space:]')
+  [[ $old_serial =~ ^[0-9a-f]{4}:[0-9a-f]{4}(:[A-Za-z0-9._-]{1,64})?$ ]] || {
+    [[ -n $serial_arg ]] \
+      || abort "6c ✗ ABORT: $CONF/usb-serial does not contain a valid VID:PID[:SERIAL]: '$old_serial'" \
+                 "set a new value with --usb-serial VID:PID[:SERIAL] or remove with --usb-serial off"
+    old_serial=""
+  }
+fi
+case $serial_arg in
+  "")  USB_SERIAL=$old_serial ;;
+  off) USB_SERIAL="" ;;
+  *)   USB_SERIAL=$serial_arg ;;
+esac
+if [[ -n $USB_SERIAL || -e $SERIAL_RULE || -e $CONF/usb-serial ]]; then
+  command -v udevadm >/dev/null || abort "6c ✗ ABORT: 'udevadm' is missing (systemd-udev)"
+  if [[ -n $USB_SERIAL ]]; then
+    rm -f -- "$tmp"
+    tmp=""
+    tmp=$(mktemp)
+    serial_vid=${USB_SERIAL:0:4} serial_pid=${USB_SERIAL:5:4} serial_sn=${USB_SERIAL:10}
+    serial_match="ENV{ID_VENDOR_ID}==\"$serial_vid\", ENV{ID_MODEL_ID}==\"$serial_pid\""
+    [[ -z $serial_sn ]] || serial_match+=", ENV{ID_SERIAL_SHORT}==\"$serial_sn\""
+    printf '%s\n' \
+      "# Generated by claude-box-setup – do not change here, but: sudo claude-box-setup --usb-serial VID:PID[:SERIAL]|off" \
+      "# Gives ONLY the serial port(s) of this VID:PID[:SERIAL] to user $U (= box in the container, keep-id)." \
+      "# usb_id sets ID_* from the tty's OWN USB device (never a hub or other ancestor)." \
+      "SUBSYSTEM==\"tty\", KERNEL==\"ttyUSB[0-9]*|ttyACM[0-9]*\", IMPORT{builtin}=\"usb_id\", $serial_match, OWNER=\"$U\"" \
+      > "$tmp"
+    install -m 644 -o root -g root "$tmp" "$SERIAL_RULE"
+    printf '%s\n' \
+      "# Generated by claude-box-setup – do not change here, but: sudo claude-box-setup --usb-serial VID:PID[:SERIAL]|off" \
+      "# The ONE VID:PID[:SERIAL] whose serial port 'claude-box-start --serial' may pass through." \
+      "$USB_SERIAL" > "$tmp"
+    install -m 644 -o root -g root "$tmp" "$CONF/usb-serial"
+  else
+    rm -f -- "$SERIAL_RULE" "$CONF/usb-serial"
+  fi
+  # Re-apply rules to all USB serial ports: the new one gets "$U", a previously enabled one
+  # falls back to the default owner (root)
+  udevadm control --reload
+  udevadm trigger --subsystem-match=tty --sysname-match='ttyUSB*' --sysname-match='ttyACM*'
+  udevadm settle --timeout=10 || true
+  if [[ -n $USB_SERIAL ]]; then
+    echo "6c ✓ serial: only $USB_SERIAL enabled ($SERIAL_RULE, $CONF/usb-serial) – usable with 'claude-box-start --serial'"
+    [[ -n ${USB_SERIAL:10} ]] || {
+      echo "! Warning: no serial number – EVERY adapter with $USB_SERIAL is handed to the box while plugged in."
+      echo "  Pin it: udevadm info /dev/ttyUSB0 | grep ID_SERIAL_SHORT, then --usb-serial $USB_SERIAL:<serial>"
+    }
+  else
+    echo "6c ✓ serial: no enablement (rule and $CONF/usb-serial removed)"
+  fi
+else
+  echo "6c ✓ serial: no enablement (enable with: sudo claude-box-setup --usb-serial VID:PID[:SERIAL])"
+fi
+
 # Build images (part of setup, but already runs as "claude", not as root)
 # They end up in the Podman storage of "claude" – root does not see them, 'start' (as claude) does.
 # mktemp -d creates the folder with 700 for root → 755/644 so that "claude" can read it.
@@ -649,10 +756,11 @@ echo "  ✓ image $PROXY_IMAGE built"
 ctx=$(mktemp -d); chmod 755 "$ctx"
 cat > "$ctx/Containerfile" <<'EOF'
 FROM docker.io/library/debian:trixie-slim
-# dfu-util + libusb: for 'claude-box-start --usb' (bootloader in DFU mode). Without --usb
-# there is no device in the container – the programs then have no effect.
+# dfu-util + libusb: for 'claude-box-start --usb' (bootloader in DFU mode). python3-serial
+# (pyserial, incl. miniterm): for 'claude-box-start --serial' – read logs, reset via DTR/RTS.
+# Without --usb/--serial there is no device in the container – the programs then have no effect.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git \
-      dfu-util libusb-1.0-0 \
+      dfu-util libusb-1.0-0 python3-serial \
  && rm -rf /var/lib/apt/lists/*
 # Normal user in the container (UID 1000); Claude never runs as root
 RUN useradd -m -u 1000 box

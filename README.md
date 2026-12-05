@@ -79,6 +79,19 @@ a device as a keyboard/storage/network interface (BadUSB); VID:PID alone is not 
 guarantee. Mitigating that is a host-side decision (e.g. USBGuard, a disposable host) and is
 out of scope for these unprivileged scripts.
 
+## Serial-port passthrough (optional, off by default)
+
+`sudo claude-box-setup --usb-serial VID:PID[:SERIAL]` enables one USB serial port (`/dev/ttyUSB*` or
+`/dev/ttyACM*`, typically a dev board's USB-UART bridge); `claude-box-start --serial` then
+passes exactly that tty into the box (combinable with `--usb`). The box gets serial data and
+DTR/RTS only – not the raw USB device – so it can read logs and flash the chip behind the
+bridge, but not reprogram the bridge. The BadUSB caveat above applies to the target chip if
+it has its own USB port. Your host user keeps access to the port (dialout/uucp group).
+Give the adapter's USB serial number (`udevadm info /dev/ttyUSB0 | grep ID_SERIAL_SHORT`):
+common bridge VID:PIDs (CP210x, CH340, FTDI) are shared by countless devices, and without it
+any of them plugged in is handed to the box. Start prints manufacturer/product/serial of the
+port it passes through.
+
 ## Known gaps
 
 - CPU and persistent-disk quotas are not yet enforced.
