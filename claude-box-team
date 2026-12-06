@@ -1,0 +1,642 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  claude-box-team – build an agent team for claude-box from ONE spec file (no root)
+#
+#  Usage:  claude-box-team build SPEC.md [--rebuild]
+#          claude-box-team list
+#
+#  The spec (AGENTS_SPEC, section 10/10.1) defines the team in a fenced ```team block of
+#  keyword lines; everything else is prose. 'build' reads the block strictly (any violation
+#  aborts), cuts the spec at its numbered headings and writes
+#      /srv/claude-work-teams/<team>-v<version>/
+#          SPEC.md            copy of the spec
+#          agents/<id>.md     one Claude Code subagent file per agent/adversary
+#          preamble.md        Gibbs' preamble: roster table + the 'preamble' sections
+#          build-report.txt   per file: size, sections, references, unresolved references
+#          MANIFEST           team/version/spec hash + sha256 of every file above
+#  'list' verifies every team folder: exactly the MANIFEST's files, unchanged, no symlinks.
+#  Deterministic, no LLM: spec text is copied, cut and appended, never rewritten.
+#  Refused: HTML comments, unclosed code fences, indented headings, control characters and
+#  invisible Unicode controls – anything that would hide text from someone reading the
+#  rendered spec, because the preamble becomes the session's highest-authority instructions.
+#  The folder is built next to the target, verified and then moved into place. An existing
+#  folder of the same version is kept if its spec hash matches and it verifies ("up to date");
+#  a different spec under the same version aborts (bump 'Version' in the spec) unless
+#  --rebuild replaces it. --rebuild never deletes the old build (a running session has it
+#  bind-mounted): it moves it to /srv/claude-work-teams/.replaced/ for you to delete later.
+#  claude-box-start --team <team>-v<version> mounts the folder read-only and checks MANIFEST.
+#  Runs as YOU (the folder is yours, the sandbox user only reads it – setup step 4e).
+# =============================================================================
+set -euo pipefail   # abort immediately on any error instead of carrying on
+export LC_ALL=C     # byte semantics and one sort order, so the same spec always builds the same files
+
+TEAM_ROOT=/srv/claude-work-teams
+ALIASES=(opus sonnet haiku fable)          # what Claude Code's Agent tool accepts (spec 10.1)
+TOOLS_RO="Read, Grep, Glob"
+TOOLS_RW="Read, Grep, Glob, Edit, Write, Bash"
+MAX_SPEC_BYTES=1048576
+
+abort() { echo "$1" >&2; shift; for z in "$@"; do echo "    $z" >&2; done; exit 1; }
+usage() { abort "Usage: claude-box-team build SPEC.md [--rebuild] | claude-box-team list"; }
+
+# bad_chars FILE – refuse bytes that hide or disguise text: NUL, control characters other than
+# tab/newline, and invisible Unicode: U+0085, soft hyphen U+00AD, zero-width and direction marks
+# U+200B–200F, separators and bidi controls U+2028–202E, U+2060–2064, U+2066–2069, BOM U+FEFF,
+# tag characters U+E0000–E007F (invisible "ASCII smuggling"). The spec ends up as the session's
+# highest-authority instructions. Byte patterns: relies on LC_ALL=C (set at the top).
+bad_chars() {
+    local f=$1 hit
+    [[ $(tr -d '\000' < "$f" | wc -c) == $(wc -c < "$f") ]] || abort "Spec contains NUL bytes."
+    hit=$(grep -n -E $'[\x01-\x08\x0b-\x1f\x7f]|\xc2[\x85\xad]|\xe2\x80[\x8b-\x8f\xa8-\xae]|\xe2\x81[\xa0-\xa4\xa6-\xa9]|\xef\xbb\xbf|\xf3\xa0[\x80-\x81]' "$f" | cut -d: -f1 | head -5 | tr '\n' ' ' || true)
+    [[ -z $hit ]] || abort "Spec contains control characters or invisible Unicode characters (lines: $hit) – remove them."
+}
+is_secnum() { [[ $1 =~ ^[0-9]+(\.[0-9]+)*$ ]]; }
+is_alias()  { local a; for a in "${ALIASES[@]}"; do [[ $1 == "$a" ]] && return 0; done; return 1; }
+covers()    { [[ $2 == "$1" || $2 == "$1".* ]]; }   # covers A B – section A includes section B
+
+# ---------------------------------------------------------------------------
+#  Spec parsing
+# ---------------------------------------------------------------------------
+
+# scan SPEC – one fence-aware pass over the spec. Fences as in CommonMark: ``` or ~~~ (3 or
+# more), indented at most 3 spaces, closed by the same character at least as long with nothing
+# after it. One record per line of interest:
+#   H<TAB>LINE<TAB>LEVEL<TAB>NUMBER<TAB>TITLE   heading outside fences (NUMBER '-' if unnumbered)
+#   B<TAB>LINE                                  a top-level ```team fence opens
+#   T<TAB>LINE<TAB>TEXT                         a line inside it
+#   E<TAB>LINE<TAB>MESSAGE                      something the build refuses
+#   N<TAB>LINES                                 number of lines (last record)
+scan() {
+    awk '
+        function indent(s,   i) { i = 1; while (i <= 4 && substr(s, i, 1) == " ") i++; return i }
+        function fence_open(s,   i, c, n) {          # sets fc, fl, info
+            i = indent(s); if (i > 4) return 0
+            c = substr(s, i, 1); if (c != "`" && c != "~") return 0
+            n = 0; while (substr(s, i + n, 1) == c) n++
+            if (n < 3) return 0
+            info = substr(s, i + n); sub(/^[ \t]+/, "", info); sub(/[ \t]+$/, "", info)
+            if (c == "`" && index(info, "`")) return 0
+            fc = c; fl = n; return 1
+        }
+        function fence_close(s,   i, n) {
+            i = indent(s); if (i > 4 || substr(s, i, 1) != fc) return 0
+            n = 0; while (substr(s, i + n, 1) == fc) n++
+            return n >= fl && substr(s, i + n) ~ /^[ \t]*$/
+        }
+        {
+            if (NR > 1) prev = cur; cur = $0
+            if (infence) {
+                if (fence_close($0)) { infence = 0; team = 0; cur = ""; next }
+                if (team) printf "T\t%d\t%s\n", NR, $0
+                next
+            }
+            if (fence_open($0)) {
+                infence = 1; opened = NR; team = (info == "team")
+                if (team) printf "B\t%d\n", NR
+                cur = ""; next
+            }
+            if (index($0, "<!--"))
+                printf "E\t%d\tHTML comment (its text is hidden when the spec is rendered) – remove it\n", NR
+            if ($0 ~ /^ #|^  #|^   #/ && $0 ~ /^ *#+( |$)/)
+                printf "E\t%d\tindented heading – start headings in column 1\n", NR
+            if (prev !~ /^[ \t]*$/ && prev !~ /^#/ && $0 ~ /^ ? ? ?(=+|-+)[ \t]*$/)
+                printf "E\t%d\tthe line above renders as a heading (setext) – use a # heading, or put a blank line before this line\n", NR
+            if ($0 ~ /^#+ /) {
+                level = index($0, " ") - 1
+                rest = substr($0, level + 2)
+                num = rest; sub(/ .*/, "", num); sub(/\.$/, "", num)
+                if (num ~ /^[0-9]+(\.[0-9]+)*$/) { title = rest; sub(/^[^ ]* */, "", title) }
+                else { num = "-"; title = rest }
+                gsub(/\t/, " ", title)
+                printf "H\t%d\t%d\t%s\t%s\n", NR, level, num, title
+            }
+        }
+        END {
+            if (infence) printf "E\t%d\tcode fence opened here is never closed\n", opened
+            printf "N\t%d\n", NR
+        }' "$1"
+}
+
+# load_spec SPEC – runs scan; fills sec_start/sec_end/sec_headend/sec_title/sec_level,
+# sec_list (spec order) and team_lno/team_text (the team block)
+declare -A sec_start=() sec_end=() sec_title=() sec_level=() sec_headend=()
+sec_list=(); team_lno=(); team_text=()
+load_spec() {
+    local spec=$1 rec kind rest l v n t total=0 blocks=0 i j p
+    local -a h_line=() h_level=() h_num=() h_title=() errs=()
+    while IFS= read -r rec; do
+        kind=${rec%%$'\t'*}; rest=${rec#*$'\t'}
+        case $kind in
+            H) IFS=$'\t' read -r l v n t <<< "$rest"
+               h_line+=("$l"); h_level+=("$v"); h_num+=("$n"); h_title+=("$t") ;;
+            B) blocks=$((blocks + 1)) ;;
+            T) team_lno+=("${rest%%$'\t'*}"); team_text+=("${rest#*$'\t'}") ;;
+            E) errs+=("line ${rest%%$'\t'*}: ${rest#*$'\t'}") ;;
+            N) total=$rest ;;
+        esac
+    done < <(scan "$spec")
+    (( ${#errs[@]} == 0 )) || abort "Spec: refused (fix these in the spec):" "${errs[@]}"
+    (( blocks == 1 )) || abort "Spec: expected exactly one \`\`\`team block outside other code blocks, found $blocks."
+    for ((i = 0; i < ${#h_line[@]}; i++)); do
+        [[ ${h_num[i]} == - ]] && continue
+        n=${h_num[i]}
+        [[ -n ${sec_start[$n]:-} ]] && abort "Spec: section $n appears twice as a heading (lines ${sec_start[$n]} and ${h_line[i]})."
+        sec_start[$n]=${h_line[i]}; sec_level[$n]=${h_level[i]}; sec_title[$n]=${h_title[i]}
+        sec_end[$n]=$total; sec_headend[$n]=$total
+        for ((j = i + 1; j < ${#h_line[@]}; j++)); do
+            if (( h_level[j] <= h_level[i] )); then sec_end[$n]=$((h_line[j] - 1)); break; fi
+        done
+        (( i + 1 < ${#h_line[@]} )) && sec_headend[$n]=$((h_line[i + 1] - 1))
+        (( sec_headend[$n] > sec_end[$n] )) && sec_headend[$n]=${sec_end[$n]}
+        sec_list+=("$n")
+    done
+    # a numbered subsection must be a deeper heading than its parent, else 'N includes N.M' breaks
+    for n in "${sec_list[@]}"; do
+        [[ $n == *.* ]] || continue
+        p=${n%.*}
+        [[ -n ${sec_start[$p]:-} ]] || continue
+        (( sec_level[$n] > sec_level[$p] )) || abort "Spec line ${sec_start[$n]}: heading $n must be one level deeper than heading $p (line ${sec_start[$p]})."
+    done
+    return 0
+}
+
+# trim – drop trailing blank lines and '---' separator lines
+trim() { awk '{ l[NR] = $0 } END { n = NR; while (n > 0 && l[n] ~ /^[[:space:]]*(---)?[[:space:]]*$/) n--; for (i = 1; i <= n; i++) print l[i] }'; }
+
+section_text()      { sed -n "${sec_start[$1]},${sec_end[$1]}p" "$SPEC" | trim; }      # with subsections
+section_head_text() { sed -n "${sec_start[$1]},${sec_headend[$1]}p" "$SPEC" | trim; }  # up to 1st subheading
+
+# refs – candidate section references in stdin, one per line: NUMBER<TAB>FORM<TAB>CONTEXT
+#   FORM: dotted (N.N anywhere) | word (section/sections/see N) | paren (item of a '(…)' list)
+refs() {
+    awk '
+        function ctx(s, p,   a) { a = p - 25; if (a < 1) a = 1; return substr(s, a, 60) }
+        function emit(n, form, s, p) { gsub(/\t/, " ", s); printf "%s\t%s\t%s\n", n, form, ctx(s, p) }
+        {
+            s = $0
+            # N.N anywhere, not inside a longer token (v0.6, 3.3V, 1.2.3.x are skipped by the bounds)
+            off = 0; t = s
+            while (match(t, /[0-9]+\.[0-9]+(\.[0-9]+)*/)) {
+                b = (off + RSTART > 1) ? substr(s, off + RSTART - 1, 1) : ""
+                a = substr(s, off + RSTART + RLENGTH, 1)
+                a2 = substr(s, off + RSTART + RLENGTH + 1, 1)
+                if (b !~ /[0-9A-Za-z._-]/ && a !~ /[0-9A-Za-z_]/ && !(a == "." && a2 ~ /[0-9]/))
+                    emit(substr(s, off + RSTART, RLENGTH), "dotted", s, off + RSTART)
+                off += RSTART + RLENGTH - 1; t = substr(s, off + 1)
+            }
+            # section N / sections N / see N
+            off = 0; t = s
+            while (match(t, /([Ss]ections?|[Ss]ee) [0-9]+(\.[0-9]+)*/)) {
+                b = (off + RSTART > 1) ? substr(s, off + RSTART - 1, 1) : ""
+                m = substr(t, RSTART, RLENGTH); n = m; sub(/^[A-Za-z]+ /, "", n)
+                a = substr(s, off + RSTART + RLENGTH, 1)
+                if (b !~ /[A-Za-z]/ && a !~ /[0-9A-Za-z_]/) emit(n, "word", s, off + RSTART)
+                off += RSTART + RLENGTH - 1; t = substr(s, off + 1)
+            }
+            # (…) lists opened at line start or after a space: items that are just N[.N] [check M]
+            off = 0; t = s
+            while (match(t, /\([^()]*\)/)) {
+                p = off + RSTART
+                b = (p > 1) ? substr(s, p - 1, 1) : " "
+                if (b == " " || b == "\t") {
+                    k = split(substr(t, RSTART + 1, RLENGTH - 2), item, /[,;]/)
+                    for (i = 1; i <= k; i++) {
+                        x = item[i]; sub(/^[ \t]+/, "", x); sub(/[ \t]+$/, "", x)
+                        if (x ~ /^[0-9]+(\.[0-9]+)*( check [0-9]+)?$/) { sub(/ .*/, "", x); emit(x, "paren", s, p) }
+                    }
+                }
+                off += RSTART; t = substr(s, off + 1)
+            }
+        }'
+}
+
+# ---------------------------------------------------------------------------
+#  team block
+# ---------------------------------------------------------------------------
+team=""; lead=""; preamble=(); gibbs_only=(); members=()
+declare -A kind=() sec=() rw=() fixed=() gate=() dname=() prefix=()
+seen_preamble=0; seen_gibbs=0
+
+block_line() {  # block_line LINENO TEXT
+    local ln=$1 text=${2%%#*} id a
+    local -a f
+    read -ra f <<< "$text"
+    (( ${#f[@]} == 0 )) && return 0
+    local where="team block, spec line $ln"
+    case ${f[0]} in
+        team)
+            (( ${#f[@]} == 2 )) || abort "$where: 'team <name>' takes exactly one name."
+            [[ -z $team ]] || abort "$where: 'team' appears more than once."
+            [[ ${f[1]} =~ ^[a-z][a-z0-9-]*$ ]] || abort "$where: team name '${f[1]}' – only a-z, 0-9 and '-', starting with a letter."
+            team=${f[1]} ;;
+        lead|agent|adversary)
+            id=${f[1]:-}
+            [[ $id =~ ^[a-z][a-z0-9]*$ ]] || abort "$where: id '$id' – only a-z and 0-9, starting with a letter."
+            [[ -z ${kind[$id]:-} ]] || abort "$where: id '$id' is defined twice."
+            is_secnum "${f[2]:-}" || abort "$where: '${f[2]:-}' is not a section number."
+            if [[ ${f[0]} == lead ]]; then
+                (( ${#f[@]} == 3 )) || abort "$where: 'lead <id> <section>' takes no further fields."
+                [[ -z $lead ]] || abort "$where: 'lead' appears more than once."
+                lead=$id
+            else
+                (( ${#f[@]} <= 5 )) || abort "$where: too many fields (<id> <section> [rw] [alias])."
+                rw[$id]=0; fixed[$id]=""
+                if (( ${#f[@]} >= 4 )); then
+                    if [[ ${f[3]} == rw ]]; then rw[$id]=1
+                    elif is_alias "${f[3]}" && (( ${#f[@]} == 4 )); then fixed[$id]=${f[3]}
+                    else abort "$where: '${f[3]}' – expected 'rw' or one alias (${ALIASES[*]}), in that order."
+                    fi
+                fi
+                if (( ${#f[@]} == 5 )); then
+                    is_alias "${f[4]}" || abort "$where: '${f[4]}' is not an alias (${ALIASES[*]})."
+                    fixed[$id]=${f[4]}
+                fi
+                members+=("$id")
+            fi
+            kind[$id]=${f[0]}; sec[$id]=${f[2]} ;;
+        gate)
+            (( ${#f[@]} >= 4 )) || abort "$where: 'gate <id> <alias> <alias> …' needs at least two aliases."
+            [[ -z ${gate[${f[1]}]:-} ]] || abort "$where: second 'gate' line for '${f[1]}'."
+            local -A dup=()
+            for a in "${f[@]:2}"; do
+                is_alias "$a" || abort "$where: '$a' is not an alias (${ALIASES[*]})."
+                [[ -z ${dup[$a]:-} ]] || abort "$where: alias '$a' listed twice."
+                dup[$a]=1
+            done
+            gate[${f[1]}]="${f[*]:2}" ;;
+        preamble|gibbs-only)
+            (( ${#f[@]} >= 2 )) || abort "$where: '${f[0]}' needs at least one section number."
+            for a in "${f[@]:1}"; do is_secnum "$a" || abort "$where: '$a' is not a section number."; done
+            if [[ ${f[0]} == preamble ]]; then
+                (( seen_preamble++ == 0 )) || abort "$where: 'preamble' appears more than once."
+                preamble=("${f[@]:1}")
+            else
+                (( seen_gibbs++ == 0 )) || abort "$where: 'gibbs-only' appears more than once."
+                gibbs_only=("${f[@]:1}")
+            fi ;;
+        *) abort "$where: unknown keyword '${f[0]}'." ;;
+    esac
+}
+
+parse_block() {  # parse_block – the team block lines collected by load_spec
+    local i
+    for ((i = 0; i < ${#team_text[@]}; i++)); do block_line "${team_lno[i]}" "${team_text[i]}"; done
+    [[ -n $team ]] || abort "Team block: 'team <name>' is missing."
+    [[ -n $lead ]] || abort "Team block: 'lead <id> <section>' is missing."
+    (( ${#members[@]} > 0 )) || abort "Team block: no 'agent' or 'adversary' lines."
+    (( seen_preamble == 1 )) || abort "Team block: 'preamble <sections>' is missing."
+}
+
+check_block() {  # cross-checks against the spec's headings; sets dname/prefix
+    local id n t name a g
+    local -A pfx=()
+    for id in "$lead" "${members[@]}"; do
+        n=${sec[$id]}
+        [[ -n ${sec_start[$n]:-} ]] || abort "Team block: section $n ('$id') is not a heading in the spec."
+        t=${sec_title[$n]}
+        [[ $t =~ ^([A-Za-z][A-Za-z0-9]*): ]] || abort "Spec line ${sec_start[$n]}: heading $n must read '$n <Name>: …' for '$id'." "found: $n $t"
+        name=${BASH_REMATCH[1]}
+        [[ ${name,,} == "$id" ]] || abort "Spec line ${sec_start[$n]}: heading $n names '$name', the team block says '$id'."
+        dname[$id]=$name
+        for g in "${gibbs_only[@]}"; do
+            [[ $id == "$lead" ]] && break
+            if covers "$g" "$n" || covers "$n" "$g"; then
+                abort "Team block: gibbs-only $g overlaps the own section $n of '$id'."
+            fi
+        done
+    done
+    for n in "${preamble[@]}" "${gibbs_only[@]}"; do
+        [[ -n ${sec_start[$n]:-} ]] || abort "Team block: section $n (preamble/gibbs-only) is not a heading in the spec."
+    done
+    for id in "${!gate[@]}"; do
+        [[ $id == "$lead" ]] && abort "Team block: 'gate' cannot name the lead '$id'."
+        [[ ${kind[$id]:-} == agent || ${kind[$id]:-} == adversary ]] || abort "Team block: 'gate $id' – no such agent or adversary."
+        [[ -z ${fixed[$id]} ]] || abort "Team block: 'gate $id' – '$id' has a fixed model (${fixed[$id]})."
+    done
+    for id in "${members[@]}"; do
+        [[ ${kind[$id]} == adversary ]] || continue
+        a=${dname[$id]:0:1}
+        [[ -z ${pfx[$a]:-} ]] || abort "Team block: adversaries '${pfx[$a]}' and '$id' share the finding prefix '$a'."
+        pfx[$a]=$id; prefix[$id]=$a
+    done
+    [[ -n ${sec_start[3]:-} ]] || abort "Spec: section 3 (global rules) is missing."
+    if [[ ${kind[*]} == *adversary* ]]; then
+        [[ -n ${sec_start[5]:-} ]] || abort "Spec: section 5 (adversary bench head) is missing."
+    fi
+    for g in "${gibbs_only[@]}"; do   # these are copied into agent files, so they cannot be gibbs-only
+        if covers "$g" 3 || covers 3 "$g"; then abort "Team block: gibbs-only $g overlaps section 3, which every agent file gets."; fi
+        if [[ ${kind[*]} == *adversary* ]] && covers "$g" 5; then
+            abort "Team block: gibbs-only $g includes the head of section 5, which adversary files get."
+        fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+#  Output
+# ---------------------------------------------------------------------------
+yaml_dq() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; printf '"%s"' "$s"; }
+contained_clash() {  # contained_clash REF SEC… – prints the first SEC strictly inside REF; 1 if none
+    local r=$1 c; shift
+    for c in "$@"; do [[ $c == "$r".* ]] && { printf '%s' "$c"; return 0; }; done; return 1
+}
+covered_by_any() { local x=$1 c; shift; for c in "$@"; do covers "$c" "$x" && return 0; done; return 1; }
+sort_secs() { tr ' ' '\n' | sed '/^$/d' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n -k5,5n -k6,6n | uniq; }  # not sort -u: 6 = 6.0 by keys
+count_you() { { grep -o -i -w -E 'you|your|yours|yourself' || true; } | wc -l; }
+
+use_me_when() {  # use_me_when ID – the text after '**Use me when:**' in the agent's own section
+    local id=$1 n=${sec[$1]} lines
+    lines=$(section_head_text "$n" | grep -E '^\*\*Use me when:\*\*' || true)
+    [[ -n $lines && $(wc -l <<< "$lines") -eq 1 ]] || abort "Spec section $n ('$id'): needs exactly one line starting with '**Use me when:**'."
+    lines=${lines#'**Use me when:**'}; lines=${lines#"${lines%%[![:space:]]*}"}
+    [[ -n $lines ]] || abort "Spec section $n ('$id'): the 'Use me when' line is empty."
+    printf '%s' "$lines"
+}
+
+build_agent() {  # build_agent ID OUTFILE REPORT
+    local id=$1 out=$2 report=$3 n=${sec[$1]} name=${dname[$1]} desc body appendix_text
+    local -a app=() unresolved=() notheading=() notfollowed=()
+    local num form ctx x copied="$n, 3"
+    [[ ${kind[$id]} == adversary ]] && copied="5 (head), $copied"
+    desc=$(use_me_when "$id")
+
+    body=$(
+        if [[ ${kind[$id]} == adversary ]]; then section_head_text 5; echo; fi
+        section_text "$n"
+        echo; section_text 3
+    )
+    # references from the main text → appendix
+    local -A want=() seen_unres=() seen_broad=()
+    local -a broad=()
+    while IFS=$'\t' read -r num form ctx; do
+        if [[ -z ${sec_start[$num]:-} ]]; then
+            if [[ $form == dotted ]]; then notheading+=("$num  …$ctx…")
+            elif [[ -z ${seen_unres[$num]:-} ]]; then unresolved+=("$num ($form)  …$ctx…"); seen_unres[$num]=1
+            fi
+            continue
+        fi
+        (( ${#gibbs_only[@]} )) && covered_by_any "$num" "${gibbs_only[@]}" && continue
+        covered_by_any "$num" "$n" 3 && continue
+        [[ ${kind[$id]} == adversary && $num == 5 ]] && continue
+        if x=$(contained_clash "$num" "$n" 3 "${gibbs_only[@]}"); then   # e.g. 'section 4' would copy 4.1 (gibbs-only) or the own 4.2 again
+            [[ -n ${seen_broad[$num]:-} ]] || broad+=("$num (contains $x)")
+            seen_broad[$num]=1; continue
+        fi
+        want[$num]=1
+    done < <(refs <<< "$body")
+    # keep only the outermost of nested references (6 and 6.7 → 6)
+    for x in $(printf '%s ' "${!want[@]}" | sort_secs); do
+        (( ${#app[@]} )) && covered_by_any "$x" "${app[@]}" && continue
+        app+=("$x")
+    done
+    appendix_text=$(for x in "${app[@]}"; do section_text "$x"; echo; done)
+    # references inside the appendix are not followed: list those the file does not contain
+    if [[ -n $appendix_text ]]; then
+        local -A seen_nf=()
+        while IFS=$'\t' read -r num form ctx; do
+            [[ -n ${sec_start[$num]:-} ]] || continue
+            (( ${#gibbs_only[@]} )) && covered_by_any "$num" "${gibbs_only[@]}" && continue
+            covered_by_any "$num" "$n" 3 "${app[@]}" && continue
+            [[ ${kind[$id]} == adversary && $num == 5 ]] && continue
+            [[ -n ${seen_nf[$num]:-} ]] && continue
+            seen_nf[$num]=1; notfollowed+=("$num")
+        done < <(refs <<< "$appendix_text")
+    fi
+
+    {
+        echo "---"
+        echo "name: $id"
+        echo "description: $(yaml_dq "Use me when: $desc")"
+        if (( rw[$id] )); then echo "tools: $TOOLS_RW"; else echo "tools: $TOOLS_RO"; fi
+        [[ -n ${fixed[$id]} ]] && echo "model: ${fixed[$id]}"
+        echo "---"
+        echo "$GENERATED"
+        echo
+        echo "SPEC_VERSION: $VERSION"
+        echo "You are $name, an agent of team $TEAM_DIR. Each dispatch brief names your instance and model in its DISPATCH line; write them in your AGENT line as ${name}[@<alias>] (model: <full model ID>)."
+        echo "In the spec text copied below, \"you\" and \"your\" always mean the user (the human who owns the project). Where that text names $name, it means you."
+        echo "Apply these in every answer. Citing a team-rule label (3.9) is optional and off by default."
+        if (( ${#gibbs_only[@]} )); then
+            echo "References to sections $(join_comma "${gibbs_only[@]}") point to Gibbs' own rules; they are not copied here and you do not apply them."
+        fi
+        echo
+        echo "AGENT SECTION"
+        echo
+        if [[ ${kind[$id]} == adversary ]]; then section_head_text 5; echo; fi
+        section_text "$n"
+        echo
+        echo "GLOBAL RULES"
+        echo
+        section_text 3
+        echo
+        echo "APPENDIX: REFERENCED SECTIONS"
+        echo
+        if (( ${#app[@]} )); then printf '%s\n' "$appendix_text" | trim; else echo "(none)"; fi
+    } > "$out"
+
+    {
+        echo "agents/$id.md  ($name, ${kind[$id]}, section $n)"
+        echo "  size: $(wc -c < "$out") bytes, $(wc -l < "$out") lines (~$(( $(wc -c < "$out") / 4 )) tokens)"
+        echo "  tools: $( (( rw[$id] )) && echo "$TOOLS_RW" || echo "$TOOLS_RO" ); model: ${fixed[$id]:-chosen per dispatch}${gate[$id]:+; gate: ${gate[$id]}}${prefix[$id]:+; finding prefix: ${prefix[$id]}}"
+        echo "  copied: $copied"
+        echo "  appendix: ${app[*]:-(none)}"
+        echo "  \"you\"/\"your\" in copied spec text: $(count_you <<< "$body$appendix_text")"
+        if (( ${#unresolved[@]} )); then
+            echo "  UNRESOLVED references (not a heading – fix in the spec):"
+            printf '    %s\n' "${unresolved[@]}"
+        fi
+        if (( ${#broad[@]} )); then
+            echo "  NOT APPENDED – reference to a section that contains an own, global or gibbs-only section:"
+            printf '    %s\n' "${broad[@]}"
+        fi
+        if (( ${#notfollowed[@]} )); then
+            echo "  references inside the appendix, not followed (not in this file): ${notfollowed[*]}"
+        fi
+        if (( ${#notheading[@]} )); then
+            echo "  N.N numbers that are not headings (ignored; check none is meant as a reference):"
+            printf '    %s\n' "${notheading[@]}" | sort -u
+        fi
+        echo
+    } >> "$report"
+}
+
+join_comma() { local IFS=,; local s="$*"; printf '%s' "${s//,/, }"; }
+
+build_preamble() {  # build_preamble OUTFILE REPORT
+    local out=$1 report=$2 id secs x
+    local -a top=()
+    secs=$(printf '%s ' "${preamble[@]}" | sort_secs)
+    for x in $secs; do
+        (( ${#top[@]} )) && covered_by_any "$x" "${top[@]}" && continue
+        top+=("$x")
+    done
+    {
+        echo "$GENERATED"
+        echo
+        echo "# Team $TEAM_DIR – you are ${dname[$lead]} (section ${sec[$lead]}), the main session"
+        echo
+        echo "Generated from the \`team\` block of the spec. The full spec is readable on demand at /etc/claude-box/team/SPEC.md."
+        echo
+        echo "| Agent | id | Section | Kind | Tools | Fixed model | Full-gate models |"
+        echo "|---|---|---|---|---|---|---|"
+        echo "| ${dname[$lead]} | $lead | ${sec[$lead]} | lead (this session) | – | – | – |"
+        for id in "${members[@]}"; do
+            echo "| ${dname[$id]} | $id | ${sec[$id]} | ${kind[$id]}${prefix[$id]:+ (${prefix[$id]})} | $( (( rw[$id] )) && echo "$TOOLS_RW" || echo "$TOOLS_RO" ) | ${fixed[$id]:-–} | ${gate[$id]:-–} |"
+        done
+        echo
+        for x in "${top[@]}"; do section_text "$x"; echo; done
+    } | trim > "$out"
+    {
+        echo "preamble.md  (managed CLAUDE.md of a --team session)"
+        echo "  size: $(wc -c < "$out") bytes (~$(( $(wc -c < "$out") / 4 )) tokens); sections: ${top[*]}"
+        echo
+    } >> "$report"
+}
+
+# ---------------------------------------------------------------------------
+#  Commands
+# ---------------------------------------------------------------------------
+cmd_build() {
+    local src=${1:-} mode=${2:-}
+    [[ -n $src ]] || usage
+    [[ -z $mode || $mode == --rebuild ]] || usage
+    (( EUID != 0 )) || abort "Run claude-box-team as your own user, not as root (the team folder belongs to you)."
+    [[ -f $src && -r $src ]] || abort "Spec not found or not readable: $src"
+    SPEC_BASE=$(basename -- "$src")
+    [[ $SPEC_BASE =~ ^[A-Za-z0-9._+-]+$ ]] || abort "Spec file name '$SPEC_BASE' – use only A-Z a-z 0-9 . _ + - (rename the file)."
+    [[ -d $TEAM_ROOT && -w $TEAM_ROOT ]] || abort "$TEAM_ROOT is missing or not writable – first: sudo claude-box-setup"
+
+    # Work on one snapshot of the spec: every check and the build read the same bytes, even if
+    # the file changes meanwhile (e.g. a download still being written).
+    SPEC=$(mktemp "$TEAM_ROOT/.spec.XXXXXXXX")
+    trap 'rm -rf -- "$SPEC" "${TMP:-}"' EXIT
+    head -c $((MAX_SPEC_BYTES + 1)) -- "$src" > "$SPEC"
+    (( $(wc -c < "$SPEC") <= MAX_SPEC_BYTES )) || abort "Spec is larger than $MAX_SPEC_BYTES bytes: $src"
+    ! grep -q $'\r' "$SPEC" || abort "Spec has Windows line endings (CR) – save it with LF line endings."
+    bad_chars "$SPEC"
+    VERSION=$(sed -En '1,10s/^Version ([0-9]+(\.[0-9]+)*)( .*)?$/\1/p' "$SPEC" | head -1)
+    is_secnum "$VERSION" || abort "Spec: no 'Version X.Y' line in its first 10 lines."
+    SPEC_SHA=$(sha256sum "$SPEC" | cut -d' ' -f1)
+
+    load_spec "$SPEC"
+    parse_block
+    check_block
+    TEAM_DIR="$team-v$VERSION"
+    [[ $TEAM_DIR =~ ^[a-z0-9][a-z0-9.-]*$ && $TEAM_DIR != *..* ]] || abort "Team folder name '$TEAM_DIR' is not allowed."
+    GENERATED="GENERATED from SPEC_VERSION $VERSION / SPEC_SHA256 $SPEC_SHA. Do not edit; rebuild."
+
+    local target=$TEAM_ROOT/$TEAM_DIR old why
+    exec 9> "$TEAM_ROOT/.lock"
+    flock -n 9 || abort "Another claude-box-team build is running."
+    if [[ -e $target ]]; then
+        old=$(sed -n 's/^SPEC_SHA256: //p' "$target/MANIFEST" 2>/dev/null || true)
+        if [[ $old == "$SPEC_SHA" && $mode != --rebuild ]]; then
+            why=$(verify_team "$target") || abort "$target was built from this spec but fails verification: $why" \
+                "Replace it: claude-box-team build $src --rebuild"
+            echo "$TEAM_DIR is up to date (same spec hash, verified) – nothing to do. (--rebuild forces a new build.)"
+            return 0
+        fi
+        [[ $mode == --rebuild ]] || abort "$target exists and was built from a different spec." \
+            "Bump 'Version' in the spec, or replace the build: claude-box-team build $src --rebuild"
+    fi
+
+    TMP=$(mktemp -d "$TEAM_ROOT/.build-$TEAM_DIR.XXXXXXXX")
+    chmod 755 "$TMP"
+    mkdir "$TMP/agents"
+    cp -- "$SPEC" "$TMP/SPEC.md"
+    local report=$TMP/build-report.txt id
+    {
+        echo "Build report – team $TEAM_DIR"
+        echo "spec: $SPEC_BASE  SPEC_VERSION $VERSION  SPEC_SHA256 $SPEC_SHA"
+        echo "lead: ${dname[$lead]} ($lead, ${sec[$lead]}); preamble: ${preamble[*]}; gibbs-only: ${gibbs_only[*]:-(none)}"
+        echo
+    } > "$report"
+    build_preamble "$TMP/preamble.md" "$report"
+    for id in "${members[@]}"; do build_agent "$id" "$TMP/agents/$id.md" "$report"; done
+
+    {
+        echo "TEAM: $team"
+        echo "SPEC_FILE: $SPEC_BASE"
+        echo "SPEC_VERSION: $VERSION"
+        echo "SPEC_SHA256: $SPEC_SHA"
+        (cd "$TMP" && find . -type f ! -name MANIFEST -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum)
+    } > "$TMP/MANIFEST"
+    find "$TMP" -type f -exec chmod 644 {} +
+    find "$TMP" -type d -exec chmod 755 {} +
+
+    why=$(verify_team "$TMP" "$TEAM_DIR") || abort "Internal error: the new build fails its own verification: $why"
+    if [[ -e $target ]]; then
+        # never delete the old build here: a running session has it bind-mounted, and deleting
+        # its files would pull them from under the session. Keep it aside for the user to remove.
+        mkdir -p "$TEAM_ROOT/.replaced"
+        old=$(mktemp -d "$TEAM_ROOT/.replaced/$TEAM_DIR.$(date +%Y%m%d-%H%M%S).XXXX")
+        mv -T -- "$target" "$old/$TEAM_DIR"
+        mv -T -- "$TMP" "$target" || abort "Moving the new build into place failed; the old one is in $old/$TEAM_DIR."
+        echo "The previous build is kept in $old – delete it once no session of $TEAM_DIR runs."
+    else
+        mv -T -- "$TMP" "$target"
+    fi
+    echo "Built $target: ${#members[@]} agent files + preamble.md (spec $VERSION, sha256 ${SPEC_SHA:0:12}…)."
+    if grep -q 'UNRESOLVED' "$target/build-report.txt"; then
+        echo "WARNING: unresolved references – see $target/build-report.txt"
+    fi
+    echo "Review: $target/build-report.txt"
+}
+
+# verify_team DIR [NAME] – succeeds only if DIR holds exactly what its MANIFEST lists, unchanged;
+# otherwise prints the first reason. NAME (default: basename of DIR) must be <TEAM>-v<SPEC_VERSION>.
+# claude-box-start runs the same checks before it mounts a team.
+verify_team() {
+    local d=$1 name=${2:-$(basename -- "$1")} m=$1/MANIFEST line i=0 team_ ver_ sha_ paths files dirs
+    [[ -f $m && ! -L $m ]] || { echo "no MANIFEST"; return 1; }
+    [[ -z $(find "$d" ! -type f ! -type d -print -quit) ]] || { echo "contains a symlink or special file"; return 1; }
+    dirs=$(cd "$d" && find . -mindepth 1 -type d -printf '%P\n')
+    [[ $dirs == agents ]] || { echo "unexpected folders: $(tr '\n' ' ' <<< "$dirs")"; return 1; }
+    paths=""
+    while IFS= read -r line; do
+        i=$((i + 1))
+        case $i in
+            1) [[ $line =~ ^TEAM:\ ([a-z][a-z0-9-]*)$ ]] || { echo "MANIFEST line 1 is not 'TEAM: …'"; return 1; }; team_=${BASH_REMATCH[1]} ;;
+            2) [[ $line =~ ^SPEC_FILE:\ [^/]+$ ]] || { echo "MANIFEST line 2 is not 'SPEC_FILE: …'"; return 1; } ;;
+            3) [[ $line =~ ^SPEC_VERSION:\ ([0-9]+(\.[0-9]+)*)$ ]] || { echo "MANIFEST line 3 is not 'SPEC_VERSION: …'"; return 1; }; ver_=${BASH_REMATCH[1]} ;;
+            4) [[ $line =~ ^SPEC_SHA256:\ ([0-9a-f]{64})$ ]] || { echo "MANIFEST line 4 is not 'SPEC_SHA256: …'"; return 1; }; sha_=${BASH_REMATCH[1]} ;;
+            *) [[ $line =~ ^[0-9a-f]{64}\ \ (SPEC\.md|preamble\.md|build-report\.txt|agents/[a-z][a-z0-9]*\.md)$ ]] \
+                   || { echo "MANIFEST line $i is not '<sha256>  <file>'"; return 1; }
+               paths+="${BASH_REMATCH[1]}"$'\n' ;;
+        esac
+    done < "$m"
+    (( i >= 4 )) || { echo "MANIFEST is incomplete"; return 1; }
+    [[ $name == "$team_-v$ver_" ]] || { echo "folder name $name does not match TEAM/SPEC_VERSION ($team_-v$ver_)"; return 1; }
+    files=$(cd "$d" && find . -type f ! -path ./MANIFEST -printf '%P\n' | sort)
+    [[ $(sort <<< "$paths" | sed '/^$/d') == "$files" ]] || { echo "the files differ from the MANIFEST list"; return 1; }
+    for line in SPEC.md preamble.md build-report.txt; do
+        grep -qx "$line" <<< "$files" || { echo "$line missing"; return 1; }
+    done
+    [[ $(sha256sum < "$d/SPEC.md" | cut -d' ' -f1) == "$sha_" ]] || { echo "SPEC.md does not match SPEC_SHA256"; return 1; }
+    (cd "$d" && tail -n +5 MANIFEST | sha256sum -c --strict --quiet >/dev/null 2>&1) || { echo "a file does not match its sha256"; return 1; }
+    return 0
+}
+
+cmd_list() {
+    local d m ok n why
+    [[ -d $TEAM_ROOT ]] || abort "$TEAM_ROOT is missing – first: sudo claude-box-setup"
+    printf '%-24s %-10s %-14s %-7s %s\n' TEAM VERSION SPEC_SHA256 AGENTS CHECK
+    for d in "$TEAM_ROOT"/*/; do
+        d=${d%/}
+        [[ -f $d/MANIFEST ]] || continue
+        m=$d/MANIFEST
+        n=$(grep -c -E '^[0-9a-f]{64}  agents/' "$m" || true)
+        if why=$(verify_team "$d"); then ok=ok; else ok="FAILED: $why"; fi
+        printf '%-24s %-10s %-14s %-7s %s\n' "$(basename -- "$d")" "$(sed -n 's/^SPEC_VERSION: //p' "$m")" \
+            "$(sed -n 's/^SPEC_SHA256: //p' "$m" | cut -c1-12)" "$n" "$ok"
+    done
+    if [[ -d $TEAM_ROOT/.replaced ]] && [[ -n $(ls -A "$TEAM_ROOT/.replaced") ]]; then
+        echo "Replaced builds kept in $TEAM_ROOT/.replaced (delete them once no session uses them):"
+        find "$TEAM_ROOT/.replaced" -mindepth 1 -maxdepth 1 -printf '    %f\n' | sort
+    fi
+}
+
+case ${1:-} in
+    build) shift; (( $# >= 1 && $# <= 2 )) || usage; cmd_build "$@" ;;
+    list)  (( $# == 1 )) || usage; cmd_list ;;
+    *)     usage ;;
+esac
