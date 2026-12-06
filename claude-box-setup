@@ -818,7 +818,14 @@ RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install.sh \
  && rm -rf /tmp/i /tmp/install.sh \
  && claude --version
 # Fixed rules that settings in the home cannot weaken (the system in the
-# container is read-only, Claude cannot change the file)
+# container is read-only, Claude cannot change the file). Besides hooks, permission rules and MCP
+# servers they shut out Claude Code PLUGINS: strictKnownMarketplaces [] admits no marketplace
+# (none can be added; installed plugins from one do not load; it also turns off the plugin scan
+# of ~/.claude/skills and /work/.claude/skills), disableSideloadFlags rejects
+# --plugin-dir/--plugin-url/--agents, syncClaudeAiPlugins false keeps out the plugins enabled
+# on your claude.ai account (the box keeps the login; that route ignores the marketplace list).
+# A plugin could otherwise bring its own agents, hooks and skills – e.g. past a --team session's
+# agent list. Toolchains come as image plugins (T7), not as Claude Code plugins.
 COPY managed-settings.json /etc/claude-code/managed-settings.json
 # Empty placeholder for the session file: 'claude-box-start' mounts a per-session CLAUDE.md
 # (managed memory: facts about the session) read-only over it. The mountpoint has to exist in
@@ -847,7 +854,10 @@ cat > "$ctx/managed-settings.json" <<'EOF'
 {
   "allowManagedHooksOnly": true,
   "allowManagedPermissionRulesOnly": true,
-  "allowedMcpServers": []
+  "allowedMcpServers": [],
+  "strictKnownMarketplaces": [],
+  "disableSideloadFlags": true,
+  "syncClaudeAiPlugins": false
 }
 EOF
 cat > "$ctx/box-entry" <<'EOF'
