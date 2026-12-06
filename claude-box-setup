@@ -824,6 +824,11 @@ COPY managed-settings.json /etc/claude-code/managed-settings.json
 # (managed memory: facts about the session) read-only over it. The mountpoint has to exist in
 # the image because the system is read-only. Without a mount it stays empty and has no effect.
 RUN : > /etc/claude-code/CLAUDE.md && chmod 644 /etc/claude-code/CLAUDE.md
+# Empty mountpoints for 'claude-box-start --team': the team's agent files (managed agents), the
+# per-session managed-settings drop-in and the team folder are mounted read-only over them.
+# Without --team they stay empty and have no effect. The label tells 'start' they exist.
+RUN mkdir -p /etc/claude-code/.claude/agents /etc/claude-code/managed-settings.d /etc/claude-box/team
+LABEL claude-box.team-mounts="1"
 # Cleans up the home at start, except for the login
 COPY box-entry /usr/local/bin/box-entry
 # The system in the container is read-only – a self-update would fail.

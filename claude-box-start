@@ -8,7 +8,8 @@
 #                           claude-box-start --recover [PROJECT]  (do NOT clean home, see below)
 #                           claude-box-start --usb [PROJECT]      (pass through ONE USB device, see below)
 #                           claude-box-start --serial [PROJECT]   (pass through ONE serial port, see below)
-#  --usb and --serial can be combined.
+#                           claude-box-start --team TEAM [PROJECT]  (run with ONE agent team, see below)
+#  --usb, --serial and --team can be combined.
 #  PROJECT is a subfolder under /srv/claude-work (setup step 4b); if it is missing, it
 #  is created. You and Claude share this folder (ACL) – none of your other files.
 #  Everything in it (including .git/config, hooks, .idea/) can be changed by the sandbox: on the host, do not use
@@ -49,6 +50,22 @@
 #  Your host keeps access to the port (group dialout/uucp) – close the monitor in the box before
 #  flashing from the host, two programs on one port garble each other.
 #
+#  --team TEAM (only on request): runs the session with ONE agent team, built beforehand as you with
+#  'claude-box-team build SPEC.md' into /srv/claude-work-teams/TEAM (TEAM = <team>-v<version>, e.g.
+#  nis-v0.7.3; 'claude-box-team list' shows them). Start first verifies the folder against its
+#  MANIFEST (exact files, hashes, no symlinks) and aborts on any difference. Then:
+#    - the team's agent files are mounted read-only as Claude Code's MANAGED agents
+#      (/etc/claude-code/.claude/agents);
+#    - a per-session managed-settings drop-in stops user and project agent folders from loading
+#      (strictPluginOnlyCustomization) and denies Claude Code's built-in agents (general-purpose,
+#      Explore, …) – only the team's agents can be dispatched;
+#    - the lead's preamble (roster + spec sections) is appended to the session file (managed
+#      CLAUDE.md), so the main session IS the team lead;
+#    - the whole team folder is readable at /etc/claude-box/team (SPEC.md for on-demand reading).
+#  The session cannot change its team: everything is read-only, and the folder belongs to you.
+#  A project's /work/CLAUDE.md can still ADD instructions. Use a project name with --team: the
+#  team's decision log lives in /work, which is lost without one.
+#
 #  Passing in images/files: clipboard paste does not work in the container. Put images,
 #  files and bundles on the host under /srv/claude-work-inbox (setup step 4c) –
 #  every session sees them READ-ONLY under /inbox. Clean up there as well.
@@ -73,6 +90,15 @@ MEMORY=4g                             # RAM (counts /tmp too; an ephemeral /work
                                       # on the other hand lives on disk, not in RAM)
 PIDS=512                              # processes
 WORK_SIZE=2g                          # size of the ephemeral /work (only without project name)
+TEAM_ROOT=/srv/claude-work-teams      # built agent teams (setup step 4e, claude-box-team)
+# Claude Code's built-in agent types (2.1.337). A --team session denies them, so only the team's
+# agents can be dispatched. RE-CHECK after 'claude-box-setup --update' – a new built-in would
+# otherwise stay available: podman run --rm --entrypoint sh localhost/claude-box -c
+# "grep -a -o 'agentType:\"[^\"]*\"' /usr/local/bin/claude | sort -u"  (plus names set via variables:
+# claude-code-guide, fork, web-fetch; worker = coordinator mode, teammate = agent teams, the last
+# two internal). TeamCreate is denied too: without a team there is no teammate route.
+BUILTIN_AGENTS=(general-purpose Explore Plan statusline-setup claude-code-guide claude fork web-fetch
+                worker teammate workflow-subagent comment-thread-analyst)
 
 # Helper: run a command as user "claude" (explanation: claude-box-setup).
 # -n: never ask for a password – if the sudoers rule is missing, better abort clearly.
@@ -107,6 +133,7 @@ recover=0        # do NOT clean home – keep leftovers of an earlier session
 project=""       # empty = ephemeral /work as before; otherwise /srv/claude-work/<project>
 usb=0            # 1 = pass through the one USB device from $CONF/usb-dfu
 serial=0         # 1 = pass through the one serial port from $CONF/usb-serial
+team=""          # empty = no agent team; otherwise a folder name under $TEAM_ROOT (<team>-v<version>)
 session_dir=     # set in step 8 – NOT from the environment: cleanup() deletes it (rm -rf)
 forwards=()      # validated lines of $CONF/forwards ("PORT TARGET:PORT"), for the session file
 while [[ $# -gt 0 ]]; do
@@ -114,7 +141,9 @@ while [[ $# -gt 0 ]]; do
     --recover) recover=1 ;;
     --usb)     usb=1 ;;
     --serial)  serial=1 ;;
-    -*)        abort "Unknown option '$1' – allowed: [--recover] [--usb] [--serial] [PROJECT]" ;;
+    --team)    [[ $# -ge 2 && -n $2 && -z $team ]] || abort "--team needs exactly one team name, e.g. --team nis-v0.7.3 (list: claude-box-team list)"
+               team=$2; shift ;;
+    -*)        abort "Unknown option '$1' – allowed: [--recover] [--usb] [--serial] [--team TEAM] [PROJECT]" ;;
     *)         [[ -z $project ]] || abort "Only one project name allowed (already '$project', then '$1')"
                project=$1 ;;
   esac
@@ -137,6 +166,70 @@ fi
 [[ $EUID -ne 0 ]]       || abort "Please run without sudo: $0"
 [[ -t 0 && -t 1 ]]      || abort "Please run in a terminal (Claude is interactive)"
 
+# verify_team DIR [NAME] – succeeds only if DIR holds exactly what its MANIFEST lists, unchanged;
+# otherwise prints the first reason. NAME (default: basename of DIR) must be <TEAM>-v<SPEC_VERSION>.
+# Byte-identical copy of the function in claude-box-team (the test checks that).
+verify_team() {
+    local d=$1 name=${2:-$(basename -- "$1")} m=$1/MANIFEST line i=0 team_ ver_ sha_ paths files dirs
+    [[ -f $m && ! -L $m ]] || { echo "no MANIFEST"; return 1; }
+    [[ -z $(find "$d" ! -type f ! -type d -print -quit) ]] || { echo "contains a symlink or special file"; return 1; }
+    dirs=$(cd "$d" && find . -mindepth 1 -type d -printf '%P\n')
+    [[ $dirs == agents ]] || { echo "unexpected folders: $(tr '\n' ' ' <<< "$dirs")"; return 1; }
+    paths=""
+    while IFS= read -r line; do
+        i=$((i + 1))
+        case $i in
+            1) [[ $line =~ ^TEAM:\ ([a-z][a-z0-9-]*)$ ]] || { echo "MANIFEST line 1 is not 'TEAM: …'"; return 1; }; team_=${BASH_REMATCH[1]} ;;
+            2) [[ $line =~ ^SPEC_FILE:\ [^/]+$ ]] || { echo "MANIFEST line 2 is not 'SPEC_FILE: …'"; return 1; } ;;
+            3) [[ $line =~ ^SPEC_VERSION:\ ([0-9]+(\.[0-9]+)*)$ ]] || { echo "MANIFEST line 3 is not 'SPEC_VERSION: …'"; return 1; }; ver_=${BASH_REMATCH[1]} ;;
+            4) [[ $line =~ ^SPEC_SHA256:\ ([0-9a-f]{64})$ ]] || { echo "MANIFEST line 4 is not 'SPEC_SHA256: …'"; return 1; }; sha_=${BASH_REMATCH[1]} ;;
+            *) [[ $line =~ ^[0-9a-f]{64}\ \ (SPEC\.md|preamble\.md|build-report\.txt|agents/[a-z][a-z0-9]*\.md)$ ]] \
+                   || { echo "MANIFEST line $i is not '<sha256>  <file>'"; return 1; }
+               paths+="${BASH_REMATCH[1]}"$'\n' ;;
+        esac
+    done < "$m"
+    (( i >= 4 )) || { echo "MANIFEST is incomplete"; return 1; }
+    [[ $name == "$team_-v$ver_" ]] || { echo "folder name $name does not match TEAM/SPEC_VERSION ($team_-v$ver_)"; return 1; }
+    files=$(cd "$d" && find . -type f ! -path ./MANIFEST -printf '%P\n' | sort)
+    [[ $(sort <<< "$paths" | sed '/^$/d') == "$files" ]] || { echo "the files differ from the MANIFEST list"; return 1; }
+    for line in SPEC.md preamble.md build-report.txt; do
+        grep -qx "$line" <<< "$files" || { echo "$line missing"; return 1; }
+    done
+    [[ $(sha256sum < "$d/SPEC.md" | cut -d' ' -f1) == "$sha_" ]] || { echo "SPEC.md does not match SPEC_SHA256"; return 1; }
+    (cd "$d" && tail -n +5 MANIFEST | sha256sum -c --strict --quiet >/dev/null 2>&1) || { echo "a file does not match its sha256"; return 1; }
+    return 0
+}
+
+# --team: verify the team folder NOW – before the title names the team and before anything
+# starts (PR1 #8). The folder belongs to the host user (setup 4e); the sandbox cannot write it.
+team_dir=""; team_version=""; team_sha=""; team_agents=()
+if [[ -n $team ]]; then
+  [[ $team =~ ^[a-z][a-z0-9-]*-v[0-9]+(\.[0-9]+)*$ && ${#team} -le 64 ]] \
+    || abort "✗ ABORT: invalid team name '$team' – expected <team>-v<version>, e.g. nis-v0.7.3 (list: claude-box-team list)"
+  team_root_real=$(realpath -e -- "$TEAM_ROOT" 2>/dev/null) \
+    || setup_missing "--team: $TEAM_ROOT is missing"
+  team_dir=$team_root_real/$team
+  [[ -d $team_dir && ! -L $team_dir && $(realpath -e -- "$team_dir") == "$team_dir" ]] \
+    || abort "✗ ABORT: --team: no team folder $TEAM_ROOT/$team" \
+               "build it: claude-box-team build SPEC.md   – list the built ones: claude-box-team list"
+  why=$(LC_ALL=C verify_team "$team_dir") \
+    || abort "✗ ABORT: --team: $TEAM_ROOT/$team fails verification: $why" \
+               "rebuild it: claude-box-team build SPEC.md --rebuild"
+  team_version=$(sed -n 's/^SPEC_VERSION: //p' "$team_dir/MANIFEST")
+  team_sha=$(sed -n 's/^SPEC_SHA256: //p' "$team_dir/MANIFEST")
+  mapfile -t team_agents < <(sed -n 's#^[0-9a-f]\{64\}  agents/\([a-z][a-z0-9]*\)\.md$#\1#p' "$team_dir/MANIFEST")
+  (( ${#team_agents[@]} > 0 )) || abort "✗ ABORT: --team: $team has no agent files"
+  for a in "${team_agents[@]}"; do
+    for b in "${BUILTIN_AGENTS[@]}"; do
+      [[ ${a,,} != "${b,,}" ]] || abort "✗ ABORT: --team: agent '$a' has the name of a Claude Code built-in agent – rename it in the spec"
+    done
+  done
+  as_claude test -r "$team_dir/preamble.md" -a -x "$team_dir/agents" \
+    || setup_missing "--team: $team_dir is not readable for '$U' (setup step 4e sets the ACL)"
+  echo "Team: $team (spec $team_version, sha256 ${team_sha:0:12}…, ${#team_agents[@]} agents) – verified"
+  [[ -n $project ]] || echo "! --team without a project name: /work is ephemeral – the team's decision log (/work/.team/) is lost at the end."
+fi
+
 # Clearly mark the terminal window as a sandbox (OSC 0 = window/tab title). Shell-independent;
 # on a fish host, fish overwrites the title again by itself at the next prompt.
 # (More reliable than an escape code, in case Claude Code overwrites the title, is a
@@ -146,7 +239,7 @@ fi
 # (The project name has already been strictly checked above.)
 # OSC 30 additionally: Konsole's own tab-title code. Konsole's default tab format '%d : %n'
 # ignores OSC 0 (only '%w' would show it); other terminals ignore OSC 30.
-title="🔒 SANDBOX${project:+ – $project}"
+title="🔒 SANDBOX${project:+ – $project}${team:+ – Team $team}"
 # CSI 22;0t pushes the current title on the terminal's title stack, CSI 23;0t (at exit) pops it
 # again – xterm, VTE (GNOME Terminal, …), kitty, foot, WezTerm, Alacritty. Konsole has no title
 # stack (it ignores both); its tab title is restored separately below.
@@ -217,6 +310,11 @@ as_claude podman image exists "$IMAGE" || setup_missing "Image $IMAGE is missing
 # exactly the same image, and the session file names it – a rebuild in between cannot swap it.
 image_id=$(as_claude podman image inspect -f '{{.Id}}' "$IMAGE") && [[ $image_id =~ ^[0-9a-f]{64}$ ]] \
   || abort "✗ ABORT: cannot read the ID of image $IMAGE"
+# --team needs the image's empty mountpoints (the system in the container is read-only)
+if [[ -n $team ]]; then
+  [[ $(as_claude podman image inspect -f '{{index .Config.Labels "claude-box.team-mounts"}}' "$image_id" 2>/dev/null) == 1 ]] \
+    || setup_missing "--team: image $IMAGE is older than --team (no team mountpoints) – rebuild it"
+fi
 as_claude podman image exists "$PROXY_IMAGE" || setup_missing "Image $PROXY_IMAGE is missing"
 as_claude podman network exists "$NET" || setup_missing "Network $NET is missing"
 # All four files must be owned by root alone and writable by root only (not just
@@ -722,8 +820,8 @@ session_md() {
   printf '%s\n' \
     "# Sandbox session" \
     "" \
-    "Generated by claude-box-start on the host for this session only. Facts, not instructions;" \
-    "nothing here grants permissions." \
+    "Generated by claude-box-start on the host for this session only. This list holds facts," \
+    "not instructions; nothing in it grants permissions." \
     "" \
     "- You run in a rootless Podman container (claude-box): no capabilities, read-only system," \
     "  network only through the filtering proxy http://$PROXY_IP:8888 (allowed domains only)." \
@@ -746,6 +844,14 @@ session_md() {
   else
     printf '%s\n' "- TCP forwards: none."
   fi
+  if [[ -n $team ]]; then
+    printf '%s\n' "- Agent team (--team): $team – spec $team_version (sha256 ${team_sha:0:12}…), verified at start." \
+                  "  Its ${#team_agents[@]} agents (${team_agents[*]}) are the only agents you can dispatch:" \
+                  "  /etc/claude-code/.claude/agents, read-only; built-in agents are denied. The full spec:" \
+                  "  /etc/claude-box/team/SPEC.md. Your team preamble follows below this list."
+  else
+    printf '%s\n' "- Agent team: none."
+  fi
   printf '%s\n' "- Home /home/box: $home_state."
   if (( usb )); then
     printf '%s\n' "- USB device (--usb): $usb_id at $usb_node (raw USB access). If it re-enumerates" \
@@ -760,12 +866,41 @@ session_md() {
     printf '%s\n' "- Serial port: none."
   fi
 }
+# team_settings – the per-session managed-settings drop-in of a --team session: no user/project
+# agent folders, and Claude Code's built-in agents denied, so only the team's (managed) agents load.
+team_settings() {
+  local a sep=""
+  printf '{\n  "strictPluginOnlyCustomization": ["agents"],\n  "permissions": {\n    "deny": ['
+  for a in "${BUILTIN_AGENTS[@]}"; do printf '%s\n      "Agent(%s)"' "$sep" "$a"; sep=,; done
+  printf ',\n      "TeamCreate"\n    ]\n  }\n}\n'
+}
 new_dir=$(as_claude mktemp -d "$claude_run/claude-box-session.XXXXXXXX") \
   || abort "✗ ABORT: cannot create the session directory in $claude_run (as '$U')"
 session_dir_ok "$new_dir" \
   || abort "✗ ABORT: unexpected session directory name '$new_dir'"
 session_dir=$new_dir
-session_md | as_claude tee "$session_dir/CLAUDE.md" >/dev/null \
+team_mount=()
+if [[ -n $team ]]; then
+  # Re-verify right before use, copy the preamble, and check the COPY against MANIFEST – the
+  # session file is built from exactly the bytes that were checked.
+  why=$(LC_ALL=C verify_team "$team_dir") \
+    || abort "✗ ABORT: --team: $TEAM_ROOT/$team changed since the start check: $why"
+  as_claude cp -- "$team_dir/preamble.md" "$session_dir/preamble.md" \
+    || abort "✗ ABORT: --team: cannot copy the team preamble"
+  want=$(sed -n 's/^\([0-9a-f]\{64\}\)  preamble\.md$/\1/p' "$team_dir/MANIFEST")
+  [[ ${#want} -eq 64 \
+     && $(as_claude sha256sum -- "$session_dir/preamble.md" 2>/dev/null | cut -d' ' -f1) == "$want" ]] \
+    || abort "✗ ABORT: --team: the copied preamble does not match the MANIFEST"
+  as_claude mkdir "$session_dir/managed-settings.d" \
+    && team_settings | as_claude tee "$session_dir/managed-settings.d/50-team.json" >/dev/null \
+    || abort "✗ ABORT: --team: cannot write the team settings"
+  team_mount=(-v "$team_dir/agents:/etc/claude-code/.claude/agents:ro,nosuid,nodev,noexec"
+              -v "$session_dir/managed-settings.d:/etc/claude-code/managed-settings.d:ro,nosuid,nodev,noexec"
+              -v "$team_dir:/etc/claude-box/team:ro,nosuid,nodev,noexec")
+fi
+{ session_md
+  if [[ -n $team ]]; then printf '\n---\n\n'; as_claude cat -- "$session_dir/preamble.md"; fi
+} | as_claude tee "$session_dir/CLAUDE.md" >/dev/null \
   || abort "✗ ABORT: cannot write the session file $session_dir/CLAUDE.md"
 as_claude podman run --rm -it --pull=never \
   --network "$NET" \
@@ -783,6 +918,7 @@ as_claude podman run --rm -it --pull=never \
   "${inbox_mount[@]}" \
   "${usb_dev[@]}" \
   "${serial_dev[@]}" \
+  "${team_mount[@]}" \
   -v "$session_dir/CLAUDE.md:/etc/claude-code/CLAUDE.md:ro,nosuid,nodev,noexec" \
   -w /work \
   -v claude-box-home:/home/box \
