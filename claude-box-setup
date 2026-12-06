@@ -39,7 +39,7 @@
 #  AFTER your review – what would get installed is whatever it last wrote, as root.
 #    cd /srv/claude-reviewed/claude-sandbox
 #    git status --porcelain            # must be empty (only reviewed, committed states)
-#    sudo install -m 755 claude-box-setup claude-box-start claude-box-review /usr/local/bin/
+#    sudo install -m 755 claude-box-setup claude-box-start claude-box-review claude-box-team /usr/local/bin/
 #    cmp <(git show HEAD:claude-box-setup) /usr/local/bin/claude-box-setup   # check
 #  FIRST INSTALL (no /srv/claude-reviewed yet, claude-box-review not installed yet):
 #    sudo install -d -m 0700 -o "$USER" -g "$(id -gn)" /srv/claude-reviewed
@@ -65,6 +65,7 @@
 #    sudo claude-box-setup --usb-serial VID:PID[:SERIAL]  # enable ONE USB serial port (step 6c)
 #    sudo claude-box-setup --usb-serial off      # remove the serial enablement again
 #    claude-box-start                  # start proxy + Claude: steps 7–8 (without root, without password)
+#    claude-box-team build SPEC.md     # as YOU (not root): build an agent team into /srv/claude-work-teams (step 4e)
 #
 #  A re-run WITHOUT --update builds from the cache – Claude Code is not updated then.
 #  A re-run WITHOUT --usb-dfu keeps the existing USB enablement (from /etc/claude-box/usb-dfu).
@@ -95,6 +96,7 @@ WORK_ROOT=/srv/claude-work            # shared working directory (one subfolder 
 INBOX_ROOT=/srv/claude-work-inbox     # shared, read-only inbox folder (step 4c)
 OLD_INBOX_ROOT=/srv/claude-work-images  # old name, renamed once in step 4c
 REVIEWED_ROOT=/srv/claude-reviewed     # your reviewed repos – only you, no claude (step 4d)
+TEAM_ROOT=/srv/claude-work-teams      # built agent teams (claude-box-team), claude read-only (step 4e)
 PODMAN_MIN=4.3.0                      # --userns=keep-id:uid=… exists from this version on
 
 # Helper: run a command as user "claude".
@@ -144,6 +146,14 @@ check_4d() {
   fi
 }
 
+# If the teams folder is missing, everything is fine (step 4e creates it).
+check_4e() {
+  [[ -e $TEAM_ROOT || -L $TEAM_ROOT ]] || return 0
+  [[ -d $TEAM_ROOT && ! -L $TEAM_ROOT && $(stat -c %U "$TEAM_ROOT") == "$SUDO_USER" ]] \
+    || abort "4e ✗ ABORT: $TEAM_ROOT is not a regular folder owned by $SUDO_USER" \
+               "check: ls -ld $TEAM_ROOT"
+}
+
 # STEP 0 – is this script placed so that only root can change it?
 # The file and every folder above it are checked: owned by root, writable for nobody
 # else. Otherwise someone could swap the script before the next sudo.
@@ -154,7 +164,7 @@ while :; do
     || abort "0 ✗ ABORT: $p can be changed by someone other than root – but setup runs as root" \
                "install first – ONLY from the reviewed copy, NEVER from /srv/claude-work –, then run from there:" \
                "  cd /srv/claude-reviewed/claude-sandbox && git status --porcelain   # must be empty" \
-               "  sudo install -m 755 claude-box-setup claude-box-start claude-box-review /usr/local/bin/" \
+               "  sudo install -m 755 claude-box-setup claude-box-start claude-box-review claude-box-team /usr/local/bin/" \
                "  sudo claude-box-setup" \
                "no /srv/claude-reviewed yet? → FIRST INSTALL in the header of this script" \
                "Debian/Ubuntu: /usr/local/bin is owned by root:staff (group-writable) – then install to" \
@@ -250,6 +260,7 @@ pv=$(podman --version | awk '{print $NF}')
 # 4c/4d, when user, UID range, linger and working folder have already been created
 check_4c
 check_4d
+check_4e
 
 # Clean up temp files on abort too (error, Ctrl-C)
 tmp="" ctx=""
@@ -436,6 +447,24 @@ if [[ ! -e $REVIEWED_ROOT && ! -L $REVIEWED_ROOT ]]; then
 fi
 check_4d
 echo "4d ✓ reviewed repos in $REVIEWED_ROOT (only $SUDO_USER, no access for $U)"
+
+# STEP 4e – built agent teams: /srv/claude-work-teams (yours, claude read-only)
+# Why: 'claude-box-team build SPEC.md' (run as YOU, never as root) turns one team spec into
+# Claude Code agent files and Gibbs' preamble, under $TEAM_ROOT/<team>-v<version>/.
+# 'claude-box-start --team <team>-v<version>' verifies such a folder (MANIFEST) and mounts it
+# read-only into the session. The session must not be able to change its own team, so:
+#   - The owner is YOU ($SUDO_USER): only you build, replace and delete teams.
+#   - Access and default ACL give "$U" only r-x (read/enter) – start reads and verifies the
+#     folder as $U; the mounts are additionally ':ro'.
+#   - o::--- : nobody else.
+# Permissions as in 4c. Never put a team folder under $WORK_ROOT – the sandbox could change it.
+check_4e
+install -d -m 2750 "$TEAM_ROOT"
+chown "$SUDO_USER:" "$TEAM_ROOT"
+chmod 2750 "$TEAM_ROOT"
+setfacl -m    "u:$U:rx" "$TEAM_ROOT"
+setfacl -d -m "u::rwx,g::rx,o::---,u:$U:rx,m::rx" "$TEAM_ROOT"
+echo "4e ✓ teams folder $TEAM_ROOT (owner $SUDO_USER, claude read-only) – build with: claude-box-team build SPEC.md"
 
 # STEP 5 – starting without password (sudoers rule)
 # Why: 'start' runs Podman as "claude" (sudo -u claude env …). The rule
