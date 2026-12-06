@@ -59,7 +59,8 @@
 #
 #  Usage:
 #    sudo claude-box-setup             # once: steps 1–6 + build images (repeatable)
-#    sudo claude-box-setup --update    # the same, but build images fresh (new Claude Code)
+#    sudo claude-box-setup --update    # the same, but build images without cache (current packages)
+#    sudo claude-box-setup --show-updates   # read-only: upstream values for the pins (see PINS below)
 #    sudo claude-box-setup --usb-dfu VID:PID   # additionally enable ONE USB device (step 6b)
 #    sudo claude-box-setup --usb-dfu off       # remove the USB enablement again
 #    sudo claude-box-setup --usb-serial VID:PID[:SERIAL]  # enable ONE USB serial port (step 6c)
@@ -67,7 +68,8 @@
 #    claude-box-start                  # start proxy + Claude: steps 7–8 (without root, without password)
 #    claude-box-team build SPEC.md     # as YOU (not root): build an agent team into /srv/claude-work-teams (step 4e)
 #
-#  A re-run WITHOUT --update builds from the cache – Claude Code is not updated then.
+#  A re-run WITHOUT --update builds from the cache. A newer Claude Code or base image comes only
+#  with a pin bump (PINS below) – --update alone fetches newer apk/apt packages, nothing else.
 #  A re-run WITHOUT --usb-dfu keeps the existing USB enablement (from /etc/claude-box/usb-dfu).
 #  Likewise for --usb-serial (/etc/claude-box/usb-serial).
 #  Options can be combined, e.g.: sudo claude-box-setup --update --usb-dfu 2886:0045
@@ -98,6 +100,32 @@ OLD_INBOX_ROOT=/srv/claude-work-images  # old name, renamed once in step 4c
 REVIEWED_ROOT=/srv/claude-reviewed     # your reviewed repos – only you, no claude (step 4d)
 TEAM_ROOT=/srv/claude-work-teams      # built agent teams (claude-box-team), claude read-only (step 4e)
 PODMAN_MIN=4.3.0                      # --userns=keep-id:uid=… exists from this version on
+
+# PINS – the build inputs (B4). The images are built from exactly these: a rebuild gets the same
+# base image and the same Claude Code, and a changed download stops the build.
+# Bump them (monthly, or on a tinyproxy/Debian advisory):
+#   1. sudo claude-box-setup --show-updates   # read-only: prints the upstream values to paste
+#   2. change them HERE, in the reviewed copy, as a commit (or hand the output to the box and
+#      review its commit) – never edit the installed script: it must stay equal to the
+#      reviewed HEAD (the 'cmp' in the header)
+#   3. install as in the header, then: sudo claude-box-setup --update
+# A digest is the one of the tag's image INDEX (all platforms); podman picks the platform and
+# checks it against the digest. A tag change (new Alpine/Debian release) is a manual edit too –
+# check that release's support status first. Packages from apk/apt are NOT pinned: an uncached
+# build fetches the current ones; $CONF/build-manifest records which, with the build date.
+# The installer pin fixes the Claude Code VERSION; the binary's bytes come from the release
+# server (checked against its own checksum list). The build record keeps the binary's sha256,
+# and a rebuild of the same version with other bytes stops (trust on first use).
+# When upstream changes install.sh, every uncached build stops at its hash until the pin is bumped.
+ALPINE_TAG=docker.io/library/alpine:3.22
+ALPINE_DIGEST=sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+DEBIAN_TAG=docker.io/library/debian:trixie-slim
+DEBIAN_DIGEST=sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+CLAUDE_VERSION=2.1.332
+INSTALL_SH_URL=https://claude.ai/install.sh
+INSTALL_SH_SHA256=2c5506d110560bf618bbe88f678f2c2a0047c86a9c6585fc84976120b1de0b44
+# Where --show-updates reads the current versions (<…>/stable, <…>/latest); not a build input.
+CLAUDE_RELEASES=https://downloads.claude.ai/claude-code-releases
 
 # Helper: run a command as user "claude".
 #   cd /tmp   – sudo keeps the current directory; but "claude" must not enter your home
@@ -154,6 +182,97 @@ check_4e() {
                "check: ls -ld $TEAM_ROOT"
 }
 
+# PINS (B4): check them before anything is built. Prints what is wrong; rc 1 if anything is.
+pins_ok() {
+  local rc=0 n v re
+  for n in ALPINE_TAG DEBIAN_TAG ALPINE_DIGEST DEBIAN_DIGEST CLAUDE_VERSION INSTALL_SH_URL INSTALL_SH_SHA256; do
+    case $n in
+      *_TAG)             re='^docker\.io/[a-z0-9]+(/[a-z0-9][a-z0-9._-]*)+:[A-Za-z0-9_][A-Za-z0-9._-]*$' ;;
+      *_DIGEST)          re='^sha256:[0-9a-f]{64}$' ;;
+      CLAUDE_VERSION)    re='^[0-9]+\.[0-9]+\.[0-9]+$' ;;
+      INSTALL_SH_URL)    re='^https://[A-Za-z0-9./_-]+$' ;;
+      INSTALL_SH_SHA256) re='^[0-9a-f]{64}$' ;;
+    esac
+    v=${!n-}
+    [[ $v =~ $re ]] || { echo "  ✗ $n='$v' is not set or malformed"; rc=1; }
+  done
+  return $rc
+}
+
+# The digest of a Docker Hub tag (its image index, else its manifest), read with curl from the
+# registry API – no pull, nothing stored. Prints sha256:… or fails.
+registry_digest() {
+  local repo tag tok
+  [[ $1 =~ ^docker\.io/([a-z0-9]+(/[a-z0-9][a-z0-9._-]*)+):([A-Za-z0-9_][A-Za-z0-9._-]*)$ ]] || return 1
+  repo=${BASH_REMATCH[1]} tag=${BASH_REMATCH[3]}
+  tok=$(curl -q --proto =https -fsS --max-time 30 "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$repo:pull" \
+          | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._-]*\)".*/\1/p') || return 1
+  [[ -n $tok ]] || return 1
+  curl -q --proto =https -fsS --max-time 30 -I -H "Authorization: Bearer $tok" \
+       -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+       "https://registry-1.docker.io/v2/$repo/manifests/$tag" \
+    | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }' | grep -xE 'sha256:[0-9a-f]{64}'
+}
+
+# --show-updates: read-only. Upstream values for the PINS, printed ready to paste. Runs as root
+# (step 0 demands sudo) but only reads from the network. The downloaded installer is kept (a new
+# file in /var/tmp, its path printed): read THAT file, not a second download – a server could
+# send another one the second time. curl -q: no ~/.curlrc (sudo may keep the caller's HOME).
+show_updates() {
+  local c n cur new f v stable="" latest="" failed=0 keep=""
+  for c in curl sha256sum; do
+    command -v "$c" >/dev/null || abort "✗ ABORT: '$c' is missing (needed by --show-updates)"
+  done
+  echo "Pins in $self_path, compared with upstream now:"
+  for n in ALPINE DEBIAN; do
+    f=${n}_TAG; cur=${n}_DIGEST
+    new=$(registry_digest "${!f}") || { new="(lookup failed)"; failed=1; }
+    echo "  ${!f}"
+    echo "      pinned: ${!cur:-(not set)}"
+    echo "    upstream: $new$([[ $new == "${!cur}" ]] && echo "   (same)")"
+    printf -v "$cur" '%s' "$new"
+  done
+  su=$(mktemp); trap 'rm -f "$su"' EXIT   # global: the trap runs after the function returned
+  if curl -q --proto =https --proto-redir =https -fsSL --max-time 60 "$INSTALL_SH_URL" -o "$su"; then
+    new=$(sha256sum < "$su" | cut -d' ' -f1)
+    if [[ $new != "$INSTALL_SH_SHA256" ]]; then
+      keep=$(mktemp /var/tmp/claude-box-install.sh.XXXXXX); cp -- "$su" "$keep"; chmod 644 "$keep"
+    fi
+  else
+    new="(download failed)"; failed=1
+  fi
+  echo "  $INSTALL_SH_URL"
+  echo "      pinned: ${INSTALL_SH_SHA256:-(not set)}"
+  echo "    upstream: $new$([[ $new == "$INSTALL_SH_SHA256" ]] && echo "   (same)")"
+  INSTALL_SH_SHA256=$new
+  v=$(curl -q --proto =https -fsS --max-time 30 "$CLAUDE_RELEASES/stable") && [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && stable=$v
+  v=$(curl -q --proto =https -fsS --max-time 30 "$CLAUDE_RELEASES/latest") && [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && latest=$v
+  [[ -n $stable ]] || failed=1
+  echo "  Claude Code"
+  echo "      pinned: ${CLAUDE_VERSION:-(not set)}"
+  echo "    upstream: stable ${stable:-(lookup failed)}, latest ${latest:-(lookup failed)}"
+  echo
+  if [[ -n $keep ]]; then
+    echo "The installer differs from the pin – read exactly the file that was hashed before you pin it:"
+    echo "  less $keep        # then: sudo rm $keep"
+  fi
+  (( ! failed )) || abort "✗ a lookup failed – no values to paste (run again later)"
+  echo "To bump, put these lines into the PINS of the reviewed copy (stable channel):"
+  echo "ALPINE_DIGEST=$ALPINE_DIGEST"
+  echo "DEBIAN_DIGEST=$DEBIAN_DIGEST"
+  echo "CLAUDE_VERSION=$stable"
+  echo "INSTALL_SH_SHA256=$INSTALL_SH_SHA256"
+}
+
+# After a build: the image must sit on the pinned base – its layer list starts with the layers
+# of the image the pinned digest resolves to (read back from podman, not from this script).
+base_ok() {  # base_ok IMAGE REF
+  local -a base built
+  mapfile -t base < <(as_claude podman image inspect --format '{{range .RootFS.Layers}}{{println .}}{{end}}' "$2" | grep .)
+  mapfile -t built < <(as_claude podman image inspect --format '{{range .RootFS.Layers}}{{println .}}{{end}}' "$1" | grep .)
+  (( ${#base[@]} > 0 && ${#built[@]} > ${#base[@]} )) && [[ ${built[*]:0:${#base[@]}} == "${base[*]}" ]]
+}
+
 # STEP 0 – is this script placed so that only root can change it?
 # The file and every folder above it are checked: owned by root, writable for nobody
 # else. Otherwise someone could swap the script before the next sudo.
@@ -177,7 +296,8 @@ done
   || abort "Please run as a normal user like this: sudo $self_path"
 
 # Options:
-#   --update            build images without cache and with a fresh base image
+#   --update            build images without cache (current apk/apt packages; pins unchanged)
+#   --show-updates      read-only: print the upstream values for the PINS, change nothing
 #   --usb-dfu VID:PID   the ONE USB device for 'claude-box-start --usb' (step 6b) –
 #                       VID:PID in bootloader/DFU mode, as lsusb shows it ("ID xxxx:yyyy")
 #   --usb-dfu off       remove the USB enablement
@@ -192,10 +312,13 @@ done
 build_flags=()
 usb_arg=""       # empty = keep existing enablement; "off" = remove; otherwise VID:PID
 serial_arg=""    # the same for --usb-serial
-allowed="allowed: [--update] [--usb-dfu VID:PID|off] [--usb-serial VID:PID[:SERIAL]|off]"
+show_updates=0
+allowed="allowed: [--update] [--usb-dfu VID:PID|off] [--usb-serial VID:PID[:SERIAL]|off] | --show-updates"
+if [[ $* == --show-updates ]]; then show_updates=1; shift; fi
+[[ " $* " != *" --show-updates "* ]] || abort "--show-updates takes no other option – $allowed"
 while [[ $# -gt 0 ]]; do
   case $1 in
-    --update)    build_flags=(--no-cache --pull=always) ;;
+    --update)    build_flags=(--no-cache) ;;
     --usb-dfu)   [[ $# -ge 2 ]] || abort "--usb-dfu needs a value – $allowed"
                  usb_arg=$2; shift; [[ -n $usb_arg ]] || abort "--usb-dfu needs a value – $allowed" ;;
     --usb-dfu=*) usb_arg=${1#--usb-dfu=}; [[ -n $usb_arg ]] || abort "--usb-dfu needs a value – $allowed" ;;
@@ -206,6 +329,12 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+if (( show_updates )); then show_updates; exit 0; fi
+pins_ok || abort "✗ ABORT: the PINS at the top of $self_path are not set (B4)" \
+                 "get the values: sudo $self_path --show-updates" \
+                 "then set them in the reviewed copy, commit, review, install (header of this script)"
+ALPINE_REF=${ALPINE_TAG%:*}@$ALPINE_DIGEST   # repo@digest: the tag is only for --show-updates
+DEBIAN_REF=${DEBIAN_TAG%:*}@$DEBIAN_DIGEST
 if [[ -n $usb_arg && $usb_arg != off ]]; then
   usb_arg=${usb_arg,,}   # lsusb shows lowercase, udev compares as text – so store lowercase
   [[ $usb_arg =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]] \
@@ -246,7 +375,7 @@ fi
 
 # Check dependencies up front – otherwise setup only aborts midway,
 # when the user and sudoers rule have already been created
-for c in podman newuidmap newgidmap visudo loginctl ip getent stat awk find; do
+for c in podman newuidmap newgidmap visudo loginctl ip getent stat awk find sha256sum; do
   command -v "$c" >/dev/null \
     || abort "✗ ABORT: '$c' is missing" \
                "Arch/CachyOS: sudo pacman -S podman" \
@@ -739,11 +868,12 @@ fi
 # mktemp -d creates the folder with 700 for root → 755/644 so that "claude" can read it.
 
 # Proxy image: Alpine with tinyproxy (filter by hostname) and socat (for forwards).
-# Bump the Alpine version regularly – tinyproxy is the only part processing foreign
+# Bump the Alpine pin regularly (PINS at the top) – tinyproxy is the only part processing foreign
 # network traffic, and security updates only exist for supported versions.
 ctx=$(mktemp -d); chmod 755 "$ctx"
 cat > "$ctx/Containerfile" <<'EOF'
-FROM docker.io/library/alpine:3.22
+ARG ALPINE_REF
+FROM ${ALPINE_REF}
 RUN apk add --no-cache tinyproxy socat
 COPY tinyproxy.conf /etc/tinyproxy/tinyproxy.conf
 COPY entrypoint.sh /entrypoint.sh
@@ -777,14 +907,23 @@ done
 exec tinyproxy -d -c /etc/tinyproxy/tinyproxy.conf
 EOF
 chmod 644 "$ctx"/*
-as_claude podman build "${build_flags[@]}" -t "$PROXY_IMAGE" "$ctx"
+# Both images are built as :new and become the ones 'start' uses only after every check
+# below (base, version, build record) has passed.
+as_claude podman build "${build_flags[@]}" --build-arg ALPINE_REF="$ALPINE_REF" -t "$PROXY_IMAGE:new" "$ctx"
 rm -rf "$ctx"
-echo "  ✓ image $PROXY_IMAGE built"
+base_ok "$PROXY_IMAGE:new" "$ALPINE_REF" \
+  || abort "✗ ABORT: $PROXY_IMAGE:new does not sit on the pinned base $ALPINE_REF – not used"
+echo "  ✓ image $PROXY_IMAGE:new built (base $ALPINE_REF)"
 
 # Claude image: a Debian with Claude Code, git and dfu-util in it
 ctx=$(mktemp -d); chmod 755 "$ctx"
 cat > "$ctx/Containerfile" <<'EOF'
-FROM docker.io/library/debian:trixie-slim
+ARG DEBIAN_REF
+FROM ${DEBIAN_REF}
+# Declared again after FROM, otherwise RUN does not see them (values: PINS in claude-box-setup)
+ARG CLAUDE_VERSION
+ARG INSTALL_SH_URL
+ARG INSTALL_SH_SHA256
 # dfu-util + libusb: for 'claude-box-start --usb' (bootloader in DFU mode). python3-serial
 # (pyserial, incl. miniterm): for 'claude-box-start --serial' – read logs, reset via DTR/RTS.
 # Without --usb/--serial there is no device in the container – the programs then have no effect.
@@ -810,13 +949,17 @@ RUN git config --system user.name "jonolt" \
 # /home/box later is a volume that is only populated from the image on first start
 # – a binary there would never be renewed on image updates.
 # Download into a file first, then run it: with "curl | bash" a download
-# error would go unnoticed (the pipe's exit code is bash's). --version checks at the end
-# whether the binary really runs.
-RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install.sh \
- && HOME=/tmp/i bash /tmp/install.sh \
+# error would go unnoticed (the pipe's exit code is bash's). The installer must have the pinned
+# sha256 (an empty pin fails too) and installs the pinned version; the version is then checked
+# EXACTLY (2.1.3 must not pass for 2.1.33). HOME=/tmp/i: the install line reads the link there.
+RUN test -n "$CLAUDE_VERSION" \
+ && curl --proto =https --proto-redir =https -fsSL "$INSTALL_SH_URL" -o /tmp/install.sh \
+ && echo "$INSTALL_SH_SHA256  /tmp/install.sh" | sha256sum -c - \
+ && HOME=/tmp/i bash /tmp/install.sh "$CLAUDE_VERSION" \
  && install -m 755 "$(readlink -f /tmp/i/.local/bin/claude)" /usr/local/bin/claude \
  && rm -rf /tmp/i /tmp/install.sh \
- && claude --version
+ && v=$(claude --version) \
+ && if [ "${v%% *}" != "$CLAUDE_VERSION" ]; then echo "Claude Code is '$v', the pin is $CLAUDE_VERSION" >&2; exit 1; fi
 # Fixed rules that settings in the home cannot weaken (the system in the
 # container is read-only, Claude cannot change the file). Besides hooks, permission rules and MCP
 # servers they shut out Claude Code PLUGINS: strictKnownMarketplaces [] admits no marketplace
@@ -890,6 +1033,67 @@ exec "$@"
 EOF
 chmod 644 "$ctx/Containerfile" "$ctx/managed-settings.json"
 chmod 755 "$ctx/box-entry"
-as_claude podman build "${build_flags[@]}" -t "$IMAGE" "$ctx"
-version=$(as_claude podman run --rm --pull=never --network none --entrypoint claude "$IMAGE" --version)
-echo "  ✓ image $IMAGE built (Claude Code $version). Start with: claude-box-start"
+as_claude podman build "${build_flags[@]}" --build-arg DEBIAN_REF="$DEBIAN_REF" \
+  --build-arg CLAUDE_VERSION="$CLAUDE_VERSION" --build-arg INSTALL_SH_URL="$INSTALL_SH_URL" \
+  --build-arg INSTALL_SH_SHA256="$INSTALL_SH_SHA256" -t "$IMAGE:new" "$ctx"
+base_ok "$IMAGE:new" "$DEBIAN_REF" || abort "✗ ABORT: $IMAGE:new does not sit on the pinned base $DEBIAN_REF – not used"
+version=$(as_claude podman run --rm --pull=never --network none --entrypoint claude "$IMAGE:new" --version)
+[[ ${version%% *} == "$CLAUDE_VERSION" ]] \
+  || abort "✗ ABORT: $IMAGE:new has Claude Code '$version', the pin is $CLAUDE_VERSION – not used"
+echo "  ✓ image $IMAGE:new built (base $DEBIAN_REF, Claude Code ${version%% *})"
+
+# Build record (B4): what the images were built from, read back from the images themselves.
+# Rewritten on every build; root-owned like the rest of $CONF. Packages are not pinned (PINS),
+# so this is where an uncached build shows what it fetched.
+inspect_id() { as_claude podman image inspect --format '{{.Id}}' "$1"; }
+in_image() { local img=$1 ep=$2; shift 2; as_claude podman run --rm --pull=never --network none --entrypoint "$ep" "$img" "$@"; }
+# Every value is taken first (a failing command aborts here, set -e) – then written.
+built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+self_sha=$(sha256sum < "$self_path" | cut -d' ' -f1)
+proxy_id=$(inspect_id "$PROXY_IMAGE:new");  alpine_id=$(inspect_id "$ALPINE_REF")
+claude_id=$(inspect_id "$IMAGE:new");        debian_id=$(inspect_id "$DEBIAN_REF")
+# no repositories: the image keeps no package index (apk add --no-cache), apk would warn about it
+apk_list=$(in_image "$PROXY_IMAGE:new" apk --repositories-file /dev/null info -v | sort)
+deb_list=$(in_image "$IMAGE:new" dpkg-query -W -f '${Package} ${Version}\n')
+bin_sha=$(in_image "$IMAGE:new" sha256sum /usr/local/bin/claude | cut -d' ' -f1)
+[[ $bin_sha =~ ^[0-9a-f]{64}$ && -n $proxy_id && -n $alpine_id && -n $claude_id && -n $debian_id \
+   && -n $apk_list && -n $deb_list ]] || abort "✗ ABORT: could not read the build record from the new images – not used"
+# The pins fix the Claude Code VERSION; its bytes come from the release server, checked only
+# against that server's own checksum list. So: the same version must have the same bytes as at
+# the last build (trust on first use). A difference stops here – the old images stay in use.
+old_bin=$(sed -n "s/^claude binary: $CLAUDE_VERSION sha256 \([0-9a-f]\{64\}\)$/\1/p" "$CONF/build-manifest" 2>/dev/null || true)
+[[ -z $old_bin || $old_bin == "$bin_sha" ]] \
+  || abort "✗ ABORT: Claude Code $CLAUDE_VERSION has other bytes than at the last build – not used" \
+           "last build: $old_bin ($CONF/build-manifest)" "now:        $bin_sha" \
+           "a changed release for the same version is unexpected – find out why before going on;" \
+           "to accept it anyway: sudo mv $CONF/build-manifest $CONF/build-manifest.old, run setup again"
+rm -f -- "$tmp"; tmp=""   # temp file of step 5/6b/6c
+tmp=$(mktemp "$CONF/.build-manifest.XXXXXX")   # the EXIT trap removes it on an abort
+{
+  echo "# claude-box build record – written by claude-box-setup on every build; do not edit"
+  echo "built: $built${build_flags[*]:+ (${build_flags[*]})}"
+  echo "setup: sha256 $self_sha"
+  echo
+  echo "[$PROXY_IMAGE]"
+  echo "image: $proxy_id"
+  echo "base: $ALPINE_REF ($ALPINE_TAG) image $alpine_id"
+  echo "packages (apk info -v):"
+  sed 's/^/  /' <<< "$apk_list"
+  echo
+  echo "[$IMAGE]"
+  echo "image: $claude_id"
+  echo "base: $DEBIAN_REF ($DEBIAN_TAG) image $debian_id"
+  echo "claude: $version, installer sha256 $INSTALL_SH_SHA256"
+  echo "claude binary: $CLAUDE_VERSION sha256 $bin_sha"
+  echo "packages (dpkg-query -W):"
+  sed 's/^/  /' <<< "$deb_list"
+} > "$tmp"
+chmod 644 "$tmp"
+# Go live: the checked images get the names 'start' uses; :new is removed.
+as_claude podman tag "$PROXY_IMAGE:new" "$PROXY_IMAGE"
+as_claude podman tag "$IMAGE:new" "$IMAGE"
+as_claude podman untag "$PROXY_IMAGE:new" "$PROXY_IMAGE:new"
+as_claude podman untag "$IMAGE:new" "$IMAGE:new"
+mv -f "$tmp" "$CONF/build-manifest"; tmp=""
+echo "  ✓ images $PROXY_IMAGE and $IMAGE in use; build record $CONF/build-manifest"
+echo "Start with: claude-box-start"
